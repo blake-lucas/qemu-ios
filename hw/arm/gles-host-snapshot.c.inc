@@ -1247,7 +1247,8 @@ static void snap_get_glsl(SnapR *r)
         if (!prog) {
             GLenum type = sr32(r);
             const uint8_t *src = srbytes(r, &len);
-            g_autofree char *s = g_strndup((const char *)src, src ? len : 0);
+            if (!src) break;            /* truncated: r->bad, and no NULL source reaches GL */
+            g_autofree char *s = g_strndup((const char *)src, len);
             const char *p = s;
             GLuint sh = glCreateShader(type);
             glShaderSource(sh, 1, &p, NULL);
@@ -1255,12 +1256,13 @@ static void snap_get_glsl(SnapR *r)
             g_hash_table_insert(*t, GUINT_TO_POINTER(guest), GUINT_TO_POINTER(sh));
             continue;
         }
-        GLuint pr = glCreateProgram(), shs[16];
+        GLuint pr = glCreateProgram(), shs[16] = { 0 };   /* 0 past a truncation: glDeleteShader ignores it */
         uint32_t nsh = sr32(r);
         for (uint32_t k = 0; k < nsh && !r->bad; k++) {
             GLenum type = sr32(r);
             const uint8_t *src = srbytes(r, &len);
-            g_autofree char *s = g_strndup((const char *)src, src ? len : 0);
+            if (!src) break;            /* truncated: r->bad, and no NULL source reaches GL */
+            g_autofree char *s = g_strndup((const char *)src, len);
             const char *p = s;
             GLuint sh = glCreateShader(type);
             glShaderSource(sh, 1, &p, NULL);
@@ -1271,7 +1273,8 @@ static void snap_get_glsl(SnapR *r)
         uint32_t linked = sr32(r), nattr = sr32(r);
         for (uint32_t k = 0; k < nattr && !r->bad; k++) {
             const uint8_t *nm = srbytes(r, &len);
-            g_autofree char *name = g_strndup((const char *)nm, nm ? len : 0);
+            if (!nm) break;
+            g_autofree char *name = g_strndup((const char *)nm, len);
             GLint loc = (GLint)sr32(r);
             if (loc >= 0) glBindAttribLocation(pr, loc, name);
         }
@@ -1286,7 +1289,8 @@ static void snap_get_glsl(SnapR *r)
         if (linked) glUseProgram(pr);
         for (uint32_t k = 0; k < nuni && !r->bad; k++) {
             const uint8_t *nm = srbytes(r, &len);
-            g_autofree char *name = g_strndup((const char *)nm, nm ? len : 0);
+            if (!nm) break;
+            g_autofree char *name = g_strndup((const char *)nm, len);
             GLenum type = sr32(r);
             GLint old_loc = (GLint)sr32(r);
             const uint8_t *val = srbytes(r, &len);
@@ -1652,7 +1656,10 @@ static bool snap_surface_ok(GLESSurface *s)
     s->dirty = s->dirty != 0;
     return (s->target == GL_TEXTURE_2D || s->target == GL_TEXTURE_RECTANGLE_ARB) &&
            s->width && s->height && s->width <= 4096 && s->height <= 4096 &&
-           (nv12 ? !s->window : gles_surface_bpp(s->format) != 0);
+           (nv12 ? !s->window : gles_surface_bpp(s->format) != 0) &&
+           /* as the bind: gles_surface_upload's twiddle indexes a square power-of-two run */
+           (s->format != GLES_SURFACE_ARGB1555_TWIDDLED ||
+            (!s->window && s->width == s->height && !(s->width & (s->width - 1)) && s->stride == s->width * 2));
 }
 
 static uint32_t snap_get_tables(SnapR *r, GHashTable *buffers, GHashTable *surfaces,
