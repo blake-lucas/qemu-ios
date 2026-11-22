@@ -909,7 +909,8 @@ static void snap_put_textures(SnapW *w)
                 swbytes(&tw, NULL, 0);  /* storage only, as a renderbuffer's (snap_get_textures) */
                 continue;
             }
-            g_autofree uint8_t *px = g_malloc((size_t)wd * ht * 4);
+            /* zeroed: a level GL can't read as RGBA leaves the buffer as it was, never host heap */
+            g_autofree uint8_t *px = g_malloc0((size_t)wd * ht * 4);
             glGetIntegerv(GL_PACK_ALIGNMENT, &unpack);
             glPixelStorei(GL_PACK_ALIGNMENT, 1);
             glGetTexImage(target, lvl, GL_RGBA, GL_UNSIGNED_BYTE, px);
