@@ -6825,16 +6825,34 @@ static bool gles_dirty_batch(void)
     return on;
 }
 
+/* The RAM offsets [*lo, *hi) of the block holding RAM offset `ram`: blocks can lie back to back in the offsets. */
+static void gles_ram_block_range(ram_addr_t ram, ram_addr_t *lo, ram_addr_t *hi)
+{
+    ram_addr_t offset;
+
+    WITH_RCU_READ_LOCK_GUARD() {
+        RAMBlock *rb = qemu_ram_block_from_host(qemu_map_ram_ptr(NULL, ram), false, &offset);
+        *lo = qemu_ram_get_offset(rb);
+        *hi = *lo + qemu_ram_get_used_length(rb);
+    }
+}
+
 /* Whether any of `s`'s pages was written since its texture was uploaded. */
 static bool gles_surface_changed(GLESSurface *s)
 {
     bool changed = !s->npages;
     g_autofree ram_addr_t *start = NULL, *len = NULL;  /* the runs cleared, re-armed in one walk below */
     unsigned ncleared = 0;
+    ram_addr_t blk_lo = 1, blk_hi = 0;  /* the last block looked up: a surface's runs are nearly always in DRAM */
 
     for (unsigned i = 0, j; i < s->npages; i = j) {
-        /* one bitmap scan per physically contiguous run */
-        for (j = i + 1; j < s->npages && s->pages[j] == s->pages[j - 1] + TARGET_PAGE_SIZE; j++) {
+        /* one bitmap scan per physically contiguous run, inside one RAM block: a clear may not cross one (the
+         * guest can map DRAM's last page and the next block's first at consecutive addresses) */
+        if (s->pages[i] < blk_lo || s->pages[i] >= blk_hi) {
+            gles_ram_block_range(s->pages[i], &blk_lo, &blk_hi);
+        }
+        for (j = i + 1; j < s->npages && s->pages[j] == s->pages[j - 1] + TARGET_PAGE_SIZE && s->pages[j] < blk_hi;
+             j++) {
         }
         bool any = false;
 
