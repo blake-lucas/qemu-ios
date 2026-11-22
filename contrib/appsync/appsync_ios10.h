@@ -47,9 +47,7 @@ static int in_amfid(void) {
     return p && !strcmp(p, "amfid");
 }
 
-static unsigned le32(const unsigned char *p) {
-    return (unsigned)p[0] | p[1] << 8 | p[2] << 16 | (unsigned)p[3] << 24;
-}
+// le32 is appsync.c's (included after it).
 
 // ---- rebinding the main executable's own imports (no interposition without insertion) ----------------------
 static int as_rebind(const char *symbol, const void *replacement) {
