@@ -83,9 +83,13 @@ LightTouchMac's docs/appsync-cleanup.md for this change's acceptance results.
 ## Limits
 
 The IPA executable must be decrypted (cryptid 0), match the device architecture,
-and use frameworks that its firmware actually provides. FairPlay decryption is
-outside this component. Kernel code-signing policy belongs to the emulator's
-boot recipe; the dylib does not modify the kernel or re-sign system binaries.
+and use frameworks that its firmware actually provides. From iOS 10 installd also
+wants its signing identifier to be the bundle identifier and an
+application-identifier entitlement, which an App Store copy has; for a bundle
+whose info it synthesizes, AppSync supplies both from CFBundleIdentifier. FairPlay
+decryption is outside this component. Kernel code-signing policy belongs to the emulator's
+boot recipe; the dylib does not modify the kernel or re-sign system binaries (the
+iPhone 5's preparation does both for 10.x's installd and amfid).
 
 Modern installation services can supply a bundle directory to the metadata
 reader. It resolves `CFBundleExecutable` from a bounded XML or binary Info.plist
