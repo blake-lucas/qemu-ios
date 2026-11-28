@@ -61,20 +61,25 @@ for source in [src / 'contrib/ios-app/qemu-ios-entry.c', src / 'contrib/ios-app/
     objects.append(str(obj))
     subprocess.run(compiler + base + ['-c', str(source), '-o', str(obj)], cwd=build, check=True)
 
-# Export the app ABI only: every qemu_ios_* function the new objects define.
+response = build / 'qemu-system-arm.exe.rsp'
+link = shlex.split(response.read_text())
+
+# Export the app ABI only: every qemu_ios_* function the new objects define, and the media import's, which meson
+# compiles with FFmpeg's flags (contrib/ios-app/qemu-ios-media.c).
 nm = compiler[0].replace('gcc-posix', 'nm').replace('-gcc', '-nm')
 if not nm.endswith('nm'):
     nm = 'x86_64-w64-mingw32-nm'
+media = [str(build / arg) for arg in link if arg.endswith('qemu-ios-media.c.obj')]
+if len(media) != 1:
+    raise RuntimeError('the link names no qemu-ios-media object: ' + str(media))
 names = set()
-for obj in objects:
+for obj in objects + media:
     for line in subprocess.check_output([nm, '-g', '--defined-only', obj], text=True).splitlines():
         fields = line.split()
         if len(fields) == 3 and fields[1] == 'T' and fields[2].startswith('qemu_ios_'):
             names.add(fields[2])
 (out / 'libqemu-arm.def').write_text('LIBRARY libqemu-arm.dll\nEXPORTS\n' + ''.join(f'    {n}\n' for n in sorted(names)))
 
-response = build / 'qemu-system-arm.exe.rsp'
-link = shlex.split(response.read_text())
 args, skip = [], False
 for arg in link:
     if skip:

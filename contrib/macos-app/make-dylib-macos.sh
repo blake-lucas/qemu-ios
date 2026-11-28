@@ -134,6 +134,10 @@ _qemu_ios_profile_start
 _qemu_ios_profile_stop
 _qemu_ios_profile_status
 _qemu_ios_ui_paused
+_qemu_ios_media_api
+_qemu_ios_media_probe
+_qemu_ios_media_convert
+_qemu_ios_media_free
 SYMS
 
 bash macos-link-dylib.sh

@@ -15,7 +15,8 @@ selected object/archive/shared-library input, including renderer/device code. Th
 stage firmware, ROMs, guest assets, or credentials. Dependencies are downloaded
 from their official release sources and SHA-256 checked against
 `dependencies.json`. FFmpeg 9.0.1 retains the macOS version/hash and both
-existing H.264 patches. Other dependencies add portable build inputs without
+existing H.264 patches; it links libx264 (a pinned stable-branch snapshot) for
+the media import's H.264 encoding. Other dependencies add portable build inputs without
 changing the macOS pin ledger. Android builds use NDK 28.2.13676358, API 28 or
 newer, static PIC third-party dependencies, and 16 KiB ELF maximum page size.
 The platform provides zlib; its metadata version is read from the NDK header.
@@ -214,8 +215,8 @@ virt-only CPU smoke. It is separate from actual guest boot acceptance.
 QEMU and reused glue retain upstream GPL terms. GLib is LGPL-2.1-or-later,
 proxy-libintl retains its GNU Library GPL v2 notice, PCRE2 BSD, libffi MIT,
 pixman MIT, libgcrypt/libgpg-error LGPL-2.1-or-later library terms, OpenSSL
-Apache-2.0 for the separate firmware dependency, and the restricted FFmpeg
-configuration LGPL. Distribution eligibility remains unresolved pending the
+Apache-2.0 for the separate firmware dependency, and FFmpeg GPL-2.0-or-later
+(configured with --enable-gpl for libx264, which is GPL-2.0-or-later). Distribution eligibility remains unresolved pending the
 actual selected-source and complete application dependency audit. Vector tests
 and source changes alone do not qualify a rebuilt engine or resolve licensing.
 Retain upstream source/license notices and provide the corresponding source,
