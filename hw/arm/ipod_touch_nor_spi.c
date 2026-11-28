@@ -9,6 +9,7 @@
 #include "system/runstate.h"
 #include "qemu/coroutine.h"
 #include "qemu/aio-wait.h"
+#include "block/thread-pool.h"
 #include "qobject/qdict.h"
 #include "qemu/file-identity.h"
 
@@ -157,6 +158,15 @@ void ipod_touch_nor_spi_open_overlay(IPodTouchNORSPIState *s, const char *path, 
         return;
     }
     blk_set_disable_request_queuing(s->blk, true);  /* a drain waits for the write a program made */
+#ifdef O_CLOEXEC
+    s->flush_fd = open(path, O_RDWR | O_BINARY | O_CLOEXEC);
+#else
+    s->flush_fd = open(path, O_RDWR | O_BINARY);
+#endif
+    if (s->flush_fd < 0) {
+        error_setg_errno(errp, errno, "Could not open the writable NOR copy for flushing");
+        return;
+    }
     if (blk_getlength(s->blk) != NOR_FLASH_SIZE) {
         error_setg(errp, "Writable NOR must contain exactly %u bytes", NOR_FLASH_SIZE);
         return;
@@ -181,9 +191,49 @@ bool ipod_touch_nor_io_failed(void)
 
 /*
  * The writable copy takes each program or erase as the chip's array does, while the status reads busy (RDY/BSY, bit
- * 0): a coroutine writes the changed range (FUA), so the host's write and flush wait off the BQL. A change made
- * meanwhile joins the range written next. None is in flight at a stop or a save (nor_quiesce), so none is migrated.
+ * 0): a coroutine writes the changed range into the host file, off the BQL. A change made meanwhile joins the range
+ * written next. None is in flight at a stop or a save (nor_quiesce), so none is migrated.
+ *
+ * The flush that makes the copy durable runs in a second coroutine once the write has landed, and the status does not
+ * wait for it: a host flush can take tens to hundreds of milliseconds, while the drivers poll a program or erase for
+ * much less. iOS 6/7's effaceable storage on the iPhone 4 gave up in under 50 ms ("unable to write any units in group
+ * 0 during commit"), and its keybag boot then halted without the system keybag (issue 36). The flush goes through its
+ * own descriptor (flush_fd), not the BlockBackend: Windows serializes I/O on one synchronous handle, so a write queued
+ * behind a FlushFileBuffers on it waited up to 336 ms on an idle NVMe PC, and 0.1 ms at most on a second handle. A
+ * killed engine still leaves the write in the host's file; a stop, reset or save waits for the flush too.
  */
+static void nor_failed(IPodTouchNORSPIState *s, const char *what, int ret)
+{
+    qatomic_set(&nor_io_failed, true);
+    s->status |= NOR_STATUS_EPE;
+    error_report("NOR persistence failed (%s): %s", what, strerror(-ret));
+    qemu_system_vmstop_request_prepare();
+    qemu_system_vmstop_request(RUN_STATE_IO_ERROR);
+}
+
+/* In the thread pool: fdatasync covers the file's data whichever descriptor wrote it. */
+static int nor_sync(void *opaque)
+{
+    IPodTouchNORSPIState *s = opaque;
+
+    return qemu_fdatasync(s->flush_fd) < 0 ? -errno : 0;
+}
+
+static void coroutine_fn nor_flush_co(void *opaque)
+{
+    IPodTouchNORSPIState *s = opaque;
+
+    do {
+        s->flush_again = false;
+        int ret = thread_pool_submit_co(nor_sync, s);
+        if (ret < 0) {
+            nor_failed(s, "flush", ret);
+        }
+    } while (s->flush_again);
+    s->flushing = false;
+    aio_wait_kick();
+}
+
 static void coroutine_fn nor_persist_co(void *opaque)
 {
     IPodTouchNORSPIState *s = opaque;
@@ -193,16 +243,18 @@ static void coroutine_fn nor_persist_co(void *opaque)
         g_autofree uint8_t *copy = g_memdup2(s->nor_data + start, length);
 
         s->dirty_start = s->dirty_end = 0;
-        int ret = blk_pwrite(s->blk, start, length, copy, BDRV_REQ_FUA);
+        int ret = blk_pwrite(s->blk, start, length, copy, 0);
         if (ret < 0) {
-            qatomic_set(&nor_io_failed, true);
-            s->status |= NOR_STATUS_EPE;
-            error_report("NOR persistence failed: %s", strerror(-ret));
-            qemu_system_vmstop_request_prepare();
-            qemu_system_vmstop_request(RUN_STATE_IO_ERROR);
+            nor_failed(s, "write", ret);
         }
     }
     s->persisting = false;
+    if (s->flushing) {
+        s->flush_again = true;      /* the flush in flight may have started before this write landed */
+    } else {
+        s->flushing = true;
+        qemu_coroutine_enter(qemu_coroutine_create(nor_flush_co, s));
+    }
     aio_wait_kick();
 }
 
@@ -232,7 +284,7 @@ static void nor_persist(IPodTouchNORSPIState *s, uint32_t start, uint32_t length
 
 static void nor_quiesce(IPodTouchNORSPIState *s)
 {
-    AIO_WAIT_WHILE(NULL, s->persisting);
+    AIO_WAIT_WHILE(NULL, s->persisting || s->flushing);
 }
 
 static void nor_reset_transaction(IPodTouchNORSPIState *s)
@@ -475,9 +527,18 @@ static void ipod_touch_nor_spi_class_init(ObjectClass *klass, const void *data)
     k->cs_polarity = SSI_CS_LOW;
 }
 
+static void ipod_touch_nor_spi_init(Object *obj)
+{
+    IPOD_TOUCH_NOR_SPI(obj)->flush_fd = -1;
+}
+
 static void ipod_touch_nor_spi_finalize(Object *obj)
 {
     IPodTouchNORSPIState *s = IPOD_TOUCH_NOR_SPI(obj);
+
+    if (s->flush_fd >= 0) {
+        close(s->flush_fd);
+    }
     if (s->blk) {
         if (blk_get_attached_dev(s->blk)) {
             blk_detach_dev(s->blk, DEVICE(s));
@@ -491,6 +552,7 @@ static const TypeInfo ipod_touch_nor_spi_type_info = {
     .parent = TYPE_SSI_PERIPHERAL,
     .instance_size = sizeof(IPodTouchNORSPIState),
     .class_init = ipod_touch_nor_spi_class_init,
+    .instance_init = ipod_touch_nor_spi_init,
     .instance_finalize = ipod_touch_nor_spi_finalize,
 };
 
