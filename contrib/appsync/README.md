@@ -45,6 +45,7 @@ Older iOS keep the insertion and interposition path above, unchanged.
 | MISValidateSignatureAndCopyInfo | Calls the original and preserves its complete non-null result dictionary; when no dictionary is returned, supplies the legacy ValidatedByProfile and SignerCertificate fields |
 | SecCertificateCreateWithData | Calls the original; only if it rejects our exact embedded DER in an installation service, retains that CFData as a certificate stand-in |
 | SecCertificateCopySubjectSummary | Synthesizes a summary only for that stand-in; otherwise calls the original |
+| csops (iOS 10 installd only, rebound like the iOS 10 hooks) | For `pid == 0` and `CS_OPS_STATUS` (0), clears `CS_ENFORCEMENT` (`0x1000`) in the answer so 10.x's installd skips WatchKit 1.0/2.0 stub validation, as `cs_enforcement_disable=1` makes 8.x and 9.x do; otherwise the original |
 
 The CoreFoundation dictionary callback exports are **structs**. Their addresses
 must be passed to dictionary creation so the keys and signer data are retained.

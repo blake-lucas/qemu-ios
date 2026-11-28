@@ -358,18 +358,38 @@ static CFTypeRef as_SecCertificateCopyOrganization(SecCertificateRef c) {
     return real ? real(c) : 0;
 }
 
+// iOS 10's release kernel ignores cs_enforcement_disable=1, leaving CS_ENFORCEMENT (0x1000) set. installd asks
+// csops(0, CS_OPS_STATUS, ...) in -[MIGlobalConfiguration codeSigningEnforcementIsDisabled] only to decide whether to
+// validate a WatchKit 1.0/2.0 stub executable, which refuses re-signed or decrypted stubs (-256). Clearing the bit in
+// installd's answer matches what the boot-arg does on 8.x and 9.x. Rebound on iOS 10 only, like the organization hook:
+// older kernels honour the boot-arg already.
+static int as_csops(int pid, unsigned int ops, void *useraddr, unsigned long usersize) {
+    int (*real)(int, unsigned int, void *, unsigned long) =
+        as_original("/usr/lib/libSystem.B.dylib", "csops", (const void *)as_csops);
+    int result = real ? real(pid, ops, useraddr, usersize) : -1;
+    if (result == 0 && in_installd() && pid == 0 && ops == 0 /* CS_OPS_STATUS */ && useraddr &&
+        usersize >= sizeof(unsigned)) {
+        unsigned flags;
+        memcpy(&flags, useraddr, sizeof flags);
+        flags &= ~0x1000u; /* CS_ENFORCEMENT */
+        memcpy(useraddr, &flags, sizeof flags);
+    }
+    return result;
+}
+
 // iOS 10: the weak LC_LOAD_DYLIB FirmwareKit gives installd and amfid; their own imports are pointed here.
 #ifndef APPSYNC_TEST
 __attribute__((constructor)) static void as_ios10_bind(void) {
     if (!as_ios10() || !(in_installd() || in_amfid())) return;
     int mis = as_rebind("_MISValidateSignatureAndCopyInfo", (const void *)as_MISValidateSignatureAndCopyInfo);
-    int sec = 0;
+    int sec = 0, cs = 0;
     if (in_installd()) {
         sec += as_rebind("_SecCertificateCreateWithData", (const void *)as_SecCertificateCreateWithData);
         sec += as_rebind("_SecCertificateCopySubjectSummary", (const void *)as_SecCertificateCopySubjectSummary);
         sec += as_rebind("_SecCertificateCopyOrganization", (const void *)as_SecCertificateCopyOrganization);
+        cs = as_rebind("_csops", (const void *)as_csops);
     }
-    AS_LOG("loaded in %s; MIS imports rebound %d, Security %d", getprogname(), mis, sec);
+    AS_LOG("loaded in %s; MIS imports rebound %d, Security %d, csops %d", getprogname(), mis, sec, cs);
 }
 #endif
 
