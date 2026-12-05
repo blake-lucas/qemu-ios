@@ -4136,6 +4136,9 @@ static GLenum gles_texture_object(uint32_t target)
  * PVRTC and paletted alike. Fish Soccer's loader uploads its kick-burst sprite as one PVRTC level and never sets a
  * filter, so it kept GL's default NEAREST_MIPMAP_LINEAR and, uncapped, drew as a white square (issue 34). Android's
  * ES 1 context has no MAX_LEVEL; gles-host-rectangle.c.inc keeps it there and filters to match.
+ *
+ * An ES 1 texture with GL_GENERATE_MIPMAP on gets its whole chain from the level-0 upload, so it is complete: it is
+ * left uncapped (lifted to GL's default if an earlier upload capped it), or the cap would hide the chain it samples.
  */
 static void gles_level_cap(uint32_t target, uint32_t level)
 {
@@ -4143,6 +4146,17 @@ static void gles_level_cap(uint32_t target, uint32_t level)
     GLint cap = 0;
 
     glGetTexParameteriv(object, GL_TEXTURE_MAX_LEVEL, &cap);
+    if (gh.api_version != 2 && object == GL_TEXTURE_2D) {
+        GLint generate = 0;
+
+        glGetTexParameteriv(object, GL_GENERATE_MIPMAP, &generate);
+        if (generate) {
+            if (cap != 1000) {
+                glTexParameteri(object, GL_TEXTURE_MAX_LEVEL, 1000);
+            }
+            return;
+        }
+    }
     if ((GLint)level > cap || (level == 0 && (object == GL_TEXTURE_2D || cap == 1000))) {
         glTexParameteri(object, GL_TEXTURE_MAX_LEVEL, (GLint)level);
     }
