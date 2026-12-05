@@ -10451,6 +10451,32 @@ static int64_t gles_host_call_1(CPUState *cpu, uint32_t slot, uint32_t ctx,
         return 1;
     }
 
+    /*
+     * OES_mapbuffer's third call: where the open mapping is, which is the guest storage glMapBuffer returned (the
+     * range's start for a range map, as ES 3 answers), or NULL while unmapped. Graveyard Shift maps its vertex
+     * buffer and then asks for the pointer here instead of keeping glMapBuffer's result; answered nothing, it wrote
+     * through NULL in memcpy as a level opened (issue 27).
+     */
+    case GLES_SLOT_GET_BUFFER_POINTERV: {       /* target, pname, params */
+        GLESBuffer *b;
+        uint32_t v;
+
+        if (a[0] != GL_ARRAY_BUFFER && a[0] != GL_ELEMENT_ARRAY_BUFFER) {
+            return gles_reject(GL_INVALID_ENUM);
+        }
+        if (a[1] != 0x88BD) {                   /* BUFFER_MAP_POINTER_OES */
+            return gles_reject(GL_INVALID_ENUM);
+        }
+        if (!(b = gles_buffer_bound(a[0]))) {
+            return gles_reject(GL_INVALID_OPERATION);
+        }
+        v = b->map_va;
+        if (a[2] && gles_guest_rw(cpu, a[2], &v, sizeof(v), 1) != 0) {
+            return -1;
+        }
+        return 0;
+    }
+
     case GLES_SLOT_GET_BUFFER_PARAMETERIV: {    /* target, pname, params */
         GLESBuffer *b = gles_buffer_bound(a[0]);
         uint32_t v;
