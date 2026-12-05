@@ -148,8 +148,17 @@ static void tick(ID timer,void *unused)
             }else if(foreground==2)status=-EACCES;
             else if(!keyboard || !msg(keyboard,sel("delegate")))status=-ENODEV;
             else if(!strcmp(op,"backspace")) {
-                if(responds(keyboard,"deleteFromInput"))msg(keyboard,sel("deleteFromInput"));
-                else status=-ENOSYS;
+                if(responds(keyboard,"deleteFromInput")) {
+                    /* The body may hold a decimal count (serial 54): a held key sends many at once, and one
+                     * round trip takes a few hundred milliseconds. No body deletes one character. */
+                    const char *digits=nl+1;
+                    unsigned room=length-(unsigned)(digits-request),count=0;
+                    for(unsigned i=0;i<room && digits[i]>='0' && digits[i]<='9' && count<1000;i++)
+                        count=count*10+(digits[i]-'0');
+                    if(!count)count=1;
+                    if(count>1000)count=1000;
+                    while(count--)msg(keyboard,sel("deleteFromInput"));
+                }else status=-ENOSYS;
             }else if(!strcmp(op,"type")) {
                 ID text=createBytes(0,(uint8_t *)nl+1,length-(nl+1-request),0x08000100,0);
                 if(!text)status=-EINVAL;
