@@ -503,7 +503,9 @@ static void gps_fix_bh(void *opaque)
         object_property_set_str(modem, "gps-fix", fix, &err);
     }
     if (err) {
-        fprintf(stderr, "[gps] fix \"%s\" refused: %s\n", fix, error_get_pretty(err));
+        /* Not the fix, nor the error that quotes it: with a phone's GPS it is where the user is, and logs get
+         * exported. */
+        fprintf(stderr, "[gps] the receiver refused a fix\n");
         error_free(err);
     }
     g_free(fix);
