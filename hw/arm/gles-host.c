@@ -1988,6 +1988,42 @@ static bool gles_client_array_enabled(uint32_t cap, bool *enabled)
     }
 }
 
+/*
+ * What the guest sees glGet say about an ES 1.1 client array's layout, and the client-active unit: its own state, for
+ * the same reason as gles_client_array_enabled. The host holds the layout of the last draw's copy, which may be
+ * another mesh's (pointers reach the host only at a draw) or the widened float copy of a GL_FIXED or GL_BYTE array
+ * (type GL_FLOAT, stride 0). Irrlicht's forceCommitToVRAM, which Fishing Kings (GitHub issue 35) runs for each texture
+ * it loads, saves the vertex and texture-coordinate pointers with glGetPointerv and their layouts with glGet, draws one
+ * point from the stack, and restores them with glVertexPointer/glTexCoordPointer; a host answer would restore the
+ * guest's pointer under another layout. An array the guest never pointed answers GL's initial size 4, GL_FLOAT,
+ * stride 0. false: not one of these.
+ */
+static bool gles_client_array_get(uint32_t pname, GLint *out)
+{
+    const GLESArray *a;
+    enum { SIZE, TYPE, STRIDE } what;
+
+    switch (pname) {
+    case GL_CLIENT_ACTIVE_TEXTURE:       *out = GL_TEXTURE0 + gh.client_active_unit; return true;
+    case GL_VERTEX_ARRAY_SIZE:           a = &gh.vertex; what = SIZE; break;
+    case GL_VERTEX_ARRAY_TYPE:           a = &gh.vertex; what = TYPE; break;
+    case GL_VERTEX_ARRAY_STRIDE:         a = &gh.vertex; what = STRIDE; break;
+    case GL_COLOR_ARRAY_SIZE:            a = &gh.color; what = SIZE; break;
+    case GL_COLOR_ARRAY_TYPE:            a = &gh.color; what = TYPE; break;
+    case GL_COLOR_ARRAY_STRIDE:          a = &gh.color; what = STRIDE; break;
+    case GL_NORMAL_ARRAY_TYPE:           a = &gh.normal; what = TYPE; break;
+    case GL_NORMAL_ARRAY_STRIDE:         a = &gh.normal; what = STRIDE; break;
+    case GL_TEXTURE_COORD_ARRAY_SIZE:    a = &gh.texcoord[gh.client_active_unit]; what = SIZE; break;
+    case GL_TEXTURE_COORD_ARRAY_TYPE:    a = &gh.texcoord[gh.client_active_unit]; what = TYPE; break;
+    case GL_TEXTURE_COORD_ARRAY_STRIDE:  a = &gh.texcoord[gh.client_active_unit]; what = STRIDE; break;
+    default:                             return false;
+    }
+    /* Set together by gles_set_pointer; the normal array's size is preset to 3, so its type says whether it was set. */
+    *out = what == STRIDE ? (GLint)a->stride : !a->type ? (what == SIZE ? 4 : GL_FLOAT) :
+           what == SIZE ? (GLint)a->size : (GLint)a->type;
+    return true;
+}
+
 static void gles_client_active(unsigned unit)
 {
     if (!gles_array_cache || gh.host_client_active_unit != unit) {
@@ -10607,6 +10643,9 @@ static int64_t gles_host_call_1(CPUState *cpu, uint32_t slot, uint32_t ctx,
             }
             /* fall through */
         default:
+            if (gh.api_version != 2 && gles_client_array_get(pname, v.i)) {
+                break;
+            }
         forward:
             emulated = false;
             if (boolean) {
