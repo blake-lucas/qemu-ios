@@ -1018,6 +1018,24 @@ static void a6_map_iop_firmware(S5L8950State *s, uint32_t base)
     s->iop_fw_mapped = true;
 }
 
+/*
+ * cpu_reset, keeping the IRQ and FIQ lines as the devices drive them: a reset clears the core's record of them
+ * (irq_line_state, interrupt_request), but not the wires. Queued after the write that starts the core, the reset can
+ * run after a device has raised a line (AE2's doorbell, the IOP's VIC), and that interrupt would be lost until the
+ * line next changed.
+ */
+static void a6_cpu_reset_keep_lines(CPUState *cs)
+{
+    ARMCPU *cpu = ARM_CPU(cs);
+    uint32_t lines = cpu->env.irq_line_state & (CPU_INTERRUPT_HARD | CPU_INTERRUPT_FIQ);
+
+    cpu_reset(cs);
+    cpu->env.irq_line_state |= lines;
+    if (lines) {
+        cpu_interrupt(cs, lines);
+    }
+}
+
 /* These run on the IOP's own thread, after it has left cpu_exec: a reset from the writer's thread races a TB the IOP
  * is still running, which stores the registers it holds over the reset values. The queue is FIFO, so a stop and a
  * start keep their order. */
@@ -1034,7 +1052,7 @@ static void a6_iop_start_work(CPUState *cs, run_on_cpu_data data)
 {
     ARMCPU *cpu = ARM_CPU(cs);
 
-    cpu_reset(cs);
+    a6_cpu_reset_keep_lines(cs);
     cpu->power_state = PSCI_ON;
     cpu->env.halt_reason = NOT_HALTED;
     cs->halted = 0;
@@ -1217,7 +1235,7 @@ static uint64_t a6_ae2_control_read(void *opaque, hwaddr offset, unsigned size)
 
 static void a6_ae2_hold_cpu(CPUState *cs)
 {
-    cpu_reset(cs);
+    a6_cpu_reset_keep_lines(cs);
     ARM_CPU(cs)->power_state = PSCI_OFF;
     cs->halted = 1;
 }
@@ -1235,7 +1253,7 @@ static void a6_ae2_start_work(CPUState *cs, run_on_cpu_data data)
     S5L8950State *s = data.host_ptr;
     ARMCPU *cpu = ARM_CPU(cs);
 
-    cpu_reset(cs);
+    a6_cpu_reset_keep_lines(cs);
     cpu_set_pc(cs, 0);  /* the firmware window puts its entry at AE2's address 0 */
     cpu->power_state = PSCI_ON;
     cpu->env.halt_reason = NOT_HALTED;

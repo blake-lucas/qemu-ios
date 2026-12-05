@@ -7,7 +7,7 @@
  * Mutation: call the work function in place in a6_ae2_hold (async branch) or in the start branch of
  * a6_ae2_control_write; the "nothing in place" assertions below must fail.
  *
- * SLICE hw/arm/s5l8950.c fn a6_ae2_hold_cpu a6_ae2_hold_work a6_ae2_start_work a6_ae2_hold a6_unmap_ae2_firmware a6_map_ae2_firmware
+ * SLICE hw/arm/s5l8950.c fn a6_cpu_reset_keep_lines a6_ae2_hold_cpu a6_ae2_hold_work a6_ae2_start_work a6_ae2_hold a6_unmap_ae2_firmware a6_map_ae2_firmware
  * SLICE hw/arm/s5l8950.c fn a6_ae2_control_write
  */
 #include <assert.h>
@@ -35,10 +35,17 @@ typedef struct {
 typedef struct {
     unsigned halted, power_state;
     uint64_t pc;
+    unsigned interrupt_request;
     struct {
-        unsigned halt_reason;
+        unsigned halt_reason, irq_line_state;
     } env;
 } CPUState;
+#define CPU_INTERRUPT_HARD 0x2
+#define CPU_INTERRUPT_FIQ 0x10
+static void cpu_interrupt(CPUState *c, unsigned mask)
+{
+    c->interrupt_request |= mask;
+}
 typedef struct {
     uint32_t ae2_regs[2048];
     CPUState *ae2_cpu;
@@ -77,6 +84,7 @@ static void cpu_reset(CPUState *c)
     resets++;
     c->halted = 1;
     c->pc = 0xdead;
+    c->interrupt_request = c->env.irq_line_state = 0;  /* as cpu_common_reset and the env reset do */
 }
 static void cpu_set_pc(CPUState *c, uint64_t pc)
 {
@@ -136,8 +144,17 @@ int main(void)
     a6_ae2_control_write(&s, 4, 3, 4);
     drain();
     assert(resets == 4 && ae2.power_state == PSCI_ON && !ae2.halted && ae2.pc == 0);
+    /* The AP rings AE2's doorbell between the start write and the queued reset: the reset keeps the IRQ line. */
+    a6_ae2_control_write(&s, 4, 0, 4);
+    a6_ae2_control_write(&s, 4, 3, 4);
+    ae2.env.irq_line_state |= CPU_INTERRUPT_HARD;
+    cpu_interrupt(&ae2, CPU_INTERRUPT_HARD);
+    drain();
+    assert(resets == 6 && ae2.power_state == PSCI_ON && (ae2.env.irq_line_state & CPU_INTERRUPT_HARD) &&
+           (ae2.interrupt_request & CPU_INTERRUPT_HARD));
+    ae2.env.irq_line_state = ae2.interrupt_request = 0;
     /* The system reset holds in place */
     a6_ae2_hold(&s, false);
-    assert(resets == 5 && ae2.power_state == PSCI_OFF && ae2.halted && queued == ran && !s.ae2_work_queued);
+    assert(resets == 7 && ae2.power_state == PSCI_OFF && ae2.halted && queued == ran && !s.ae2_work_queued);
     puts("PASS: AE2 hold and start from the AP are queued work in order; the system reset holds in place");
 }
