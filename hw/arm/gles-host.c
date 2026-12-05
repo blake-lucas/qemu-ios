@@ -1099,6 +1099,9 @@ static bool gles_index_range;
 /* LT_GLES_GLSL_HOIST=off leaves late #extension directives where the app put them (gles_glsl_hoist_extensions), for
  * same-binary A/B runs. */
 static bool gles_glsl_hoist;
+/* LT_GLES_GLSL_TRIM=off leaves stray tokens after #else and #endif (gles_glsl_trim_directives), for same-binary A/B
+ * runs. */
+static bool gles_glsl_trim;
 /* Focused wall timings, independent of per-draw and live capture timers. */
 static bool gles_context_prof;
 static bool gles_present_prof;
@@ -1144,6 +1147,8 @@ static void gles_read_switches(void)
     gles_index_range = !v || (strcmp(v, "off") && strcmp(v, "0"));
     v = getenv("LT_GLES_GLSL_HOIST");
     gles_glsl_hoist = !v || (strcmp(v, "off") && strcmp(v, "0"));
+    v = getenv("LT_GLES_GLSL_TRIM");
+    gles_glsl_trim = !v || (strcmp(v, "off") && strcmp(v, "0"));
     v = getenv("LT_GLES_CONTEXT_PROF");
     gles_context_prof = v && strcmp(v, "off") && strcmp(v, "0");
     v = getenv("LT_GLES_PRESENT_PROF");
@@ -1453,6 +1458,39 @@ static void gles_guest_gen_low(GLuint *ids, uint32_t n, GLESGenKind kind)
                     high, ids[i]);
         }
     }
+}
+
+/*
+ * A new framebuffer gets the lowest name free in its context, as on the device, whatever the driver numbered it. iOS
+ * hands a deleted framebuffer's name to the next one generated; Mesa numbers past the highest name in use. Fishing
+ * Kings (GitHub issue 35, iPhone 4) deletes its screen framebuffer 1 and generates the new one when its view is laid
+ * out again, while its fisher-pick screen kept the 1 it read at launch: given 3 here, that screen bound the deleted 1,
+ * which binding created empty (FRAMEBUFFER_INCOMPLETE_MISSING_ATTACHMENT), and drew a flat teal screen. A name stands
+ * in use while the driver holds it (bound at least once) or it means the drawable or has recorded attachments (the
+ * host binds gh.fbo for it instead); each name handed out is bound once here, which creates it, so neither the driver
+ * nor this count hands it out again before the guest binds it.
+ */
+static void gles_guest_gen_framebuffers(GLuint *ids, uint32_t n) {
+    GLint bound = 0;
+    GLuint next = 1;
+
+    glGetIntegerv(GL_FRAMEBUFFER_BINDING_EXT, &bound);
+    glDeleteFramebuffersEXT(n, ids);
+    for (uint32_t i = 0; i < n; i++) {
+        while (next < GLES_PRIVATE_NAME &&
+               (glIsFramebufferEXT(next) || g_hash_table_contains(gh.fbo_drawable, GUINT_TO_POINTER(next)) ||
+                (gh.fb_attach && g_hash_table_contains(gh.fb_attach, GUINT_TO_POINTER(next))))) {
+            next++;
+        }
+        if (next >= GLES_PRIVATE_NAME) {
+            gles_refuse("gen:framebuffer-names");
+            ids[i] = 0;
+            continue;
+        }
+        ids[i] = next++;
+        glBindFramebufferEXT(GL_FRAMEBUFFER_EXT, ids[i]);
+    }
+    glBindFramebufferEXT(GL_FRAMEBUFFER_EXT, bound);
 }
 
 /* A framebuffer's attachments as the guest made them: color 0, depth, stencil; each its type (GL_TEXTURE or
@@ -1986,6 +2024,79 @@ static bool gles_client_array_enabled(uint32_t cap, bool *enabled)
     case GL_MATRIX_INDEX_ARRAY_OES: *enabled = gh.matrix_index.enabled; return true;
     default:                        return false;
     }
+}
+
+/*
+ * What the guest sees glGet say about an ES 1.1 client array's layout, and the client-active unit: its own state, for
+ * the same reason as gles_client_array_enabled. The host holds the layout of the last draw's copy, which may be
+ * another mesh's (pointers reach the host only at a draw) or the widened float copy of a GL_FIXED or GL_BYTE array
+ * (type GL_FLOAT, stride 0). Irrlicht's forceCommitToVRAM, which Fishing Kings (GitHub issue 35) runs for each texture
+ * it loads, saves the vertex and texture-coordinate pointers with glGetPointerv and their layouts with glGet, draws one
+ * point from the stack, and restores them with glVertexPointer/glTexCoordPointer; a host answer would restore the
+ * guest's pointer under another layout. An array the guest never pointed answers GL's initial size 4, GL_FLOAT,
+ * stride 0. false: not one of these.
+ */
+static bool gles_client_array_get(uint32_t pname, GLint *out) {
+    const GLESArray *a;
+    enum { SIZE, TYPE, STRIDE } what;
+
+    switch (pname) {
+    case GL_CLIENT_ACTIVE_TEXTURE:
+        *out = GL_TEXTURE0 + gh.client_active_unit;
+        return true;
+    case GL_VERTEX_ARRAY_SIZE:
+        a = &gh.vertex;
+        what = SIZE;
+        break;
+    case GL_VERTEX_ARRAY_TYPE:
+        a = &gh.vertex;
+        what = TYPE;
+        break;
+    case GL_VERTEX_ARRAY_STRIDE:
+        a = &gh.vertex;
+        what = STRIDE;
+        break;
+    case GL_COLOR_ARRAY_SIZE:
+        a = &gh.color;
+        what = SIZE;
+        break;
+    case GL_COLOR_ARRAY_TYPE:
+        a = &gh.color;
+        what = TYPE;
+        break;
+    case GL_COLOR_ARRAY_STRIDE:
+        a = &gh.color;
+        what = STRIDE;
+        break;
+    case GL_NORMAL_ARRAY_TYPE:
+        a = &gh.normal;
+        what = TYPE;
+        break;
+    case GL_NORMAL_ARRAY_STRIDE:
+        a = &gh.normal;
+        what = STRIDE;
+        break;
+    case GL_TEXTURE_COORD_ARRAY_SIZE:
+        a = &gh.texcoord[gh.client_active_unit];
+        what = SIZE;
+        break;
+    case GL_TEXTURE_COORD_ARRAY_TYPE:
+        a = &gh.texcoord[gh.client_active_unit];
+        what = TYPE;
+        break;
+    case GL_TEXTURE_COORD_ARRAY_STRIDE:
+        a = &gh.texcoord[gh.client_active_unit];
+        what = STRIDE;
+        break;
+    default:
+        return false;
+    }
+    /* Set together by gles_set_pointer; the normal array's size is preset to 3, so its type says whether it was set. */
+    *out = what == STRIDE ? (GLint)a->stride
+           : !a->type     ? (what == SIZE ? 4 : GL_FLOAT)
+           : what == SIZE ? (GLint)a->size
+                          : (GLint)a->type;
+    return true;
 }
 
 static void gles_client_active(unsigned unit)
@@ -7902,6 +8013,84 @@ static char *gles_glsl_hoist_extensions(const char *src)
     return g_string_free(out, false);
 }
 
+/*
+ * Stray tokens after #else and #endif, blanked. GLSL ES 1.00 allows only a comment after either. Mesa, NVIDIA and
+ * Adreno refuse the compile; C preprocessors only warn, and Apple's compiler must have taken it, since Backstab
+ * shipped its Glitch engine's textured fragment shader with `#endif]`. With that shader
+ * failed, every glyph quad of the game's text and minimap drew a pink outline (GitHub issue 40). Each stray character
+ * becomes a space, so compile errors keep their lines and columns; comments stay. NULL when nothing changes.
+ */
+static char *gles_glsl_trim_directives(const char *src)
+{
+    char *out = NULL;
+    bool comment = false;
+
+    for (const char *p = src; *p;) {
+        const char *eol = strchr(p, '\n');
+        const char *end = eol ? eol : p + strlen(p);
+        const char *t = p;
+
+        for (;;) {                              /* blanks and whole comments before a '#' */
+            if (comment) {
+                while (t + 1 < end && !(t[0] == '*' && t[1] == '/')) {
+                    t++;
+                }
+                if (t + 1 >= end) {
+                    t = end;
+                    break;
+                }
+                comment = false;
+                t += 2;
+            }
+            while (t < end && g_ascii_isspace(*t)) {
+                t++;
+            }
+            if (t + 1 < end && t[0] == '/' && t[1] == '*') {
+                comment = true;
+                t += 2;
+                continue;
+            }
+            break;
+        }
+        if (t < end && *t == '#') {
+            const char *d = t + 1, *w;
+
+            while (d < end && (*d == ' ' || *d == '\t')) {
+                d++;
+            }
+            w = d;
+            while (w < end && (g_ascii_isalnum(*w) || *w == '_')) {
+                w++;
+            }
+            if ((w - d == 4 && !strncmp(d, "else", 4)) || (w - d == 5 && !strncmp(d, "endif", 5))) {
+                for (t = w; t < end; t++) {
+                    if (comment) {
+                        if (t + 1 < end && t[0] == '*' && t[1] == '/') {
+                            comment = false;
+                            t++;
+                        }
+                    } else if (t + 1 < end && t[0] == '/' && t[1] == '/') {
+                        break;
+                    } else if (t + 1 < end && t[0] == '/' && t[1] == '*') {
+                        comment = true;
+                        t++;
+                    } else if (!g_ascii_isspace(*t)) {
+                        if (!out) {
+                            out = g_strdup(src);
+                        }
+                        out[t - src] = ' ';
+                    }
+                }
+                p = eol ? eol + 1 : end;
+                continue;
+            }
+        }
+        gles_glsl_scan(t, end, &comment);
+        p = eol ? eol + 1 : end;
+    }
+    return out;
+}
+
 /* ES GLSL 1.00 -> desktop GLSL 1.20: drop #version and precision statements,
  * and define the precision qualifiers away.
  *
@@ -8883,8 +9072,8 @@ static GHashTable **gles_uloc_table(void)
 }
 
 /* The guest's own text of each shader, for glGetShaderSource and SHADER_SOURCE_LENGTH: the host holds the text after
- * gles_glsl_hoist_extensions and, on the desktop, the GLSL 1.20 translation. Not in snapshots, so a restored shader
- * answers with the host's text. */
+ * gles_glsl_trim_directives, gles_glsl_hoist_extensions and, on the desktop, the GLSL 1.20 translation. Not in
+ * snapshots, so a restored shader answers with the host's text. */
 static GHashTable **gles_glsl_source_table(void)
 {
     return gh.group ? &gh.group->glsl_source : &gh.glsl_source;
@@ -9125,11 +9314,16 @@ static bool gles_es2_call(CPUState *cpu, uint32_t slot, uint32_t argc,
             }
             g_hash_table_insert(*sources, GUINT_TO_POINTER(ga[0]), g_strdup(src->str));
         }
-        g_autofree char *hoisted = gles_glsl_hoist ? gles_glsl_hoist_extensions(src->str) : NULL;
+        g_autofree char *trimmed = gles_glsl_trim ? gles_glsl_trim_directives(src->str) : NULL;
+        if (trimmed) {
+            fprintf(stderr, "[gles] ES2 shader %u: stray tokens after #else/#endif dropped\n", ga[0]);
+        }
+        const char *text = trimmed ? trimmed : src->str;
+        g_autofree char *hoisted = gles_glsl_hoist ? gles_glsl_hoist_extensions(text) : NULL;
         if (hoisted) {
             fprintf(stderr, "[gles] ES2 shader %u: late #extension moved to the top\n", ga[0]);
         }
-        g_autofree char *fetched = gles_es2_fetch_glsl(hoisted ? hoisted : src->str);
+        g_autofree char *fetched = gles_es2_fetch_glsl(hoisted ? hoisted : text);
 
         glsl = gles_es2_glsl(fetched);
 #if !defined(GLES_HOST_EAGL) && !defined(GLES_HOST_EGL_ES)
@@ -10656,6 +10850,9 @@ static int64_t gles_host_call_1(CPUState *cpu, uint32_t slot, uint32_t ctx,
             }
             /* fall through */
         default:
+            if (gh.api_version != 2 && gles_client_array_get(pname, v.i)) {
+                break;
+            }
         forward:
             emulated = false;
             if (boolean) {
@@ -11487,7 +11684,11 @@ static int64_t gles_host_call_1(CPUState *cpu, uint32_t slot, uint32_t ctx,
         } else {
             glGenFramebuffersEXT(n, ids);
         }
-        gles_guest_gen_low(ids, n, slot == GLES_SLOT_GEN_RENDERBUFFERS ? GLES_GEN_RENDERBUFFER : GLES_GEN_FRAMEBUFFER);
+        if (slot == GLES_SLOT_GEN_RENDERBUFFERS) {
+            gles_guest_gen_low(ids, n, GLES_GEN_RENDERBUFFER);
+        } else {
+            gles_guest_gen_framebuffers(ids, n);
+        }
         if (a[1] && n && gles_guest_rw(cpu, a[1], (uint8_t *)ids, n * sizeof(GLuint), 1) != 0) {
             gles_refuse("gen-write:%u", slot);
         }
@@ -11673,12 +11874,10 @@ static int64_t gles_host_call_1(CPUState *cpu, uint32_t slot, uint32_t ctx,
         } else {
             for (i = 0; i < n; i++) {
                 if (gh.fb_attach) g_hash_table_remove(gh.fb_attach, GUINT_TO_POINTER(ids[i]));
-                /* Never let the guest delete gh.fbo out from under the
-                 * present path by deleting the name that stands for it. */
-                if (g_hash_table_remove(gh.fbo_drawable,
-                                        GUINT_TO_POINTER(ids[i]))) {
-                    ids[i] = 0;
-                }
+                /* The name stops standing for the drawable. gh.fbo is in the private range and never this name, so
+                 * the host object deleted below is the guest's own (made when it bound the name), and the name is
+                 * free again for gles_guest_gen_framebuffers (issue 35: kept, it made the next one 3, not 1). */
+                g_hash_table_remove(gh.fbo_drawable, GUINT_TO_POINTER(ids[i]));
                 /* GL: deleting the bound framebuffer binds 0. Left pointing at the
                  * dead name, the next bind's surface sync asked the default
                  * framebuffer for COLOR_ATTACHMENT0 (INVALID_ENUM; 2.x CA's
