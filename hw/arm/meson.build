@@ -164,6 +164,20 @@ if ipod_avcodec.found() and ipod_avutil.found()
     dependencies: [ipod_avcodec, ipod_avutil], compile_args: ['-DIT_HAVE_AVCODEC']))
 endif
 
+# The apps' media import (contrib/ios-app/qemu-ios-media.c) converts user files with the same FFmpeg, plus
+# libavformat, libswscale, libswresample and the libx264 encoder libavcodec carries. Built here, where FFmpeg's
+# flags are known on every host; without those libraries it compiles to stubs that say so.
+media_avformat = dependency('libavformat', required: false)
+media_swscale = dependency('libswscale', required: false)
+media_swresample = dependency('libswresample', required: false)
+if ipod_avcodec.found() and ipod_avutil.found() and media_avformat.found() and media_swscale.found() and media_swresample.found()
+  arm_ss.add(when: 'CONFIG_IPOD_TOUCH_2G', if_true: [files('../../contrib/ios-app/qemu-ios-media.c'),
+    declare_dependency(dependencies: [media_avformat, media_swscale, media_swresample, ipod_avcodec, ipod_avutil],
+                       compile_args: ['-DIT_HAVE_MEDIA'])])
+else
+  arm_ss.add(when: 'CONFIG_IPOD_TOUCH_2G', if_true: files('../../contrib/ios-app/qemu-ios-media.c'))
+endif
+
 
 # The iOS AES/PKE models call OpenSSL directly, independent of QEMU's cipher backend.
 if host_os == 'windows'
