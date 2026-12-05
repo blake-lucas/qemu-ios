@@ -867,8 +867,9 @@ static GArray *snap_names(GLESHost *h, SnapKind kind, GLboolean (*exists)(GLuint
     g_array_sort(names, snap_name_cmp);
     if (getenv("LT_STATE_GL_LOG")) {
         static const char *const what[] = { "textures", "renderbuffers", "framebuffers" };
-        fprintf(stderr, "[gles] snapshot: %u %s (%u recorded, %u probed%s)\n", names->len, what[kind],
-                g_hash_table_size(ledger), g_hash_table_size(seen), missing ? "; some recorded ones are gone" : "");
+        /* A recorded name the host doesn't have is no loss: a drawable's renderbuffer never reaches the host. */
+        fprintf(stderr, "[gles] snapshot: %u %s (%u recorded, %u of them not on the host; %u probed)\n", names->len,
+                what[kind], g_hash_table_size(ledger), missing, g_hash_table_size(seen));
     }
     g_hash_table_destroy(seen);
     return names;
