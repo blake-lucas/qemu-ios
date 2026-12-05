@@ -360,6 +360,8 @@ static void gles_native_level_set(GLenum native_target, GLint level, GLenum inte
     GLESEGLLevel *l=&texture->level[level];
     free(l->shadow);
     *l=(GLESEGLLevel){ w, h, internal, format, type, false, NULL };
+    if (!level)
+        gles_native_max_level_level0(texture, native_target);
     if (!gles_native_level_readable(format,type) && !gles_native_level_depth(format) && w>0 && h>0 &&
         gles_native_level_bpp(format,type)) {
         size_t n=(size_t)w*h*gles_native_level_bpp(format,type);

@@ -295,6 +295,7 @@ static inline const char *gles_id_name(uint32_t id)
 #define GLES_SLOT_MAP_BUFFER                   GLES_ID_glMapBuffer
 #define GLES_SLOT_UNMAP_BUFFER                 GLES_ID_glUnmapBuffer
 #define GLES_SLOT_GET_BUFFER_PARAMETERIV       GLES_ID_glGetBufferParameteriv
+#define GLES_SLOT_GET_BUFFER_POINTERV          GLES_ID_glGetBufferPointerv
 
 /* OES framebuffer-object entry points. EAGL uses these itself inside
  * -renderbufferStorage:fromDrawable:, so a real CAEAGLLayer client cannot get
