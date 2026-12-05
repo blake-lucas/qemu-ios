@@ -416,6 +416,52 @@ static void snap_capture_fixed(GLESCtxGL *s)
     glMatrixMode(mode);
 }
 
+/*
+ * 9: each texture unit's EXT_texture_lod_bias (Zombie Highway's, issue 17), which GLESCtxGL lacks (its layout is
+ * fixed for the states before 9). Only a fixed-function context has the texture environment.
+ */
+#ifndef GL_TEXTURE_FILTER_CONTROL_EXT
+#define GL_TEXTURE_FILTER_CONTROL_EXT 0x8500
+#define GL_TEXTURE_LOD_BIAS_EXT 0x8501
+#endif
+static void snap_put_units(SnapW *w, const GLESCtxGL *s)
+{
+    uint32_t n = snap_fixed() ? s->units : 0;
+
+    sw32(w, n);
+    for (uint32_t u = 0; u < n; u++) {
+        GLfloat bias = 0;
+        glActiveTexture(GL_TEXTURE0 + u);
+        glGetTexEnvfv(GL_TEXTURE_FILTER_CONTROL_EXT, GL_TEXTURE_LOD_BIAS_EXT, &bias);
+        sw32(w, float_as_u32(bias));
+    }
+    glActiveTexture(s->active_tex ? s->active_tex : GL_TEXTURE0);
+    snap_drain("capture: texture units' lod bias");
+}
+
+static uint32_t snap_get_units(SnapR *r, GLfloat *bias)
+{
+    uint32_t n = sr32(r);
+
+    if (n > GLES_MAX_TEXUNITS) {
+        r->bad = true;
+        return 0;
+    }
+    for (uint32_t u = 0; u < n; u++) bias[u] = u32_as_float(sr32(r));
+    return n;
+}
+
+static void snap_apply_units(const GLESCtxGL *s, uint32_t n, const GLfloat *bias)
+{
+    if (!snap_fixed()) return;
+    for (uint32_t u = 0; u < n && u < (uint32_t)s->units; u++) {
+        glActiveTexture(GL_TEXTURE0 + u);
+        glTexEnvf(GL_TEXTURE_FILTER_CONTROL_EXT, GL_TEXTURE_LOD_BIAS_EXT, bias[u]);
+    }
+    glActiveTexture(s->active_tex ? s->active_tex : GL_TEXTURE0);
+    snap_drain("apply: texture units' lod bias");
+}
+
 /* The counts snap_apply_gl indexes its arrays with, as snap_capture_gl bounds them. */
 static bool snap_gl_ok(const GLESCtxGL *s)
 {
@@ -881,86 +927,110 @@ static bool snap_es_drawable_level(GLuint name, GLESEGLLevel *l)
     }
 }
 
+#ifndef GL_TEXTURE_MAX_ANISOTROPY_EXT
+#define GL_TEXTURE_MAX_ANISOTROPY_EXT 0x84FE
+#endif
+
+/* The levels the layer keeps for `image` of texture `t`: a 2D or rectangle texture's own, a cube map face's. */
+static GLESEGLLevel *snap_es_levels(GLESEGLTexture *t, GLenum image)
+{
+    if (image >= GL_TEXTURE_CUBE_MAP_POSITIVE_X && image <= GL_TEXTURE_CUBE_MAP_NEGATIVE_Z) {
+        return t->faces ? &t->faces[(image - GL_TEXTURE_CUBE_MAP_POSITIVE_X) * GLES_EGL_LEVELS] : NULL;
+    }
+    return t->level;
+}
+
 static void snap_put_textures(SnapW *w, GLESHost *h)
 {
     GByteArray *body = g_byte_array_new();
     SnapW tw = { body };
     uint32_t count = 0;
     GArray *names = g_array_new(false, false, sizeof(GLuint));
-    static bool cube_said;
 
     sw32(w, gles_egl_current->textures->next_name);
     /* Names first: binding one can free another the layer was keeping only for a binding. */
     for (GLESEGLTexture *t = gles_egl_current->textures->head; t; t = t->next) {
         if (t->deleted || t->hidden || !t->name) continue;
-        if (t->target == GL_TEXTURE_2D || t->target == GL_TEXTURE_RECTANGLE_ARB) {
+        if (t->target == GL_TEXTURE_2D || t->target == GL_TEXTURE_RECTANGLE_ARB || t->target == GL_TEXTURE_CUBE_MAP) {
             g_array_append_val(names, t->name);
-        } else if (t->target && !cube_said) {
-            cube_said = true;
+        } else if (t->target) {
             fprintf(stderr, "[gles] snapshot: texture %u has an unsupported target 0x%x; dropped\n", t->name,
                     t->target);
         }
     }
+    if (getenv("LT_STATE_GL_LOG")) fprintf(stderr, "[gles] snapshot: %u textures (the layer's list)\n", names->len);
     for (guint i = 0; i < names->len; i++) {
         static const GLenum p[] = { GL_TEXTURE_MIN_FILTER, GL_TEXTURE_MAG_FILTER, GL_TEXTURE_WRAP_S,
                                     GL_TEXTURE_WRAP_T, GL_GENERATE_MIPMAP, GL_TEXTURE_MAX_LEVEL };
         GLuint name = g_array_index(names, GLuint, i);
         GLESEGLTexture *t = gles_native_texture(name, false);
         GLenum target;
+        GLfloat aniso = 0;
+        unsigned faces;
 
         if (!t) continue;
         target = t->target;
+        faces = target == GL_TEXTURE_CUBE_MAP ? 6 : 1;
         glBindTexture(target, name);
         count++;
         sw32(&tw, name);
         sw32(&tw, target);
         for (unsigned k = 0; k < ARRAY_SIZE(p); k++) {
             GLint v = INT32_MIN; /* a parameter this context doesn't have stays as it is on load */
-            if (k < 4 || (k == 4 && snap_fixed()) || k == 5)
+            if (k < 4 || (k == 4 && snap_fixed() && target == GL_TEXTURE_2D) || k == 5)
                 glGetTexParameteriv(target, p[k], &v);
             sw32(&tw, v);
         }
         snap_drain("texture parameters");
-        for (GLint lvl = 0; lvl < GLES_EGL_LEVELS; lvl++) {
-            GLESEGLLevel l;
-            bool generated;
-            g_autofree uint8_t *px = NULL;
-            const void *bytes = NULL;
-            uint32_t len = 0;
+        /* 9: the anisotropy (the layer's where the host has none, gles_native_anisotropy_kept), 0 for none */
+        glGetTexParameterfv(target, GL_TEXTURE_MAX_ANISOTROPY_EXT, &aniso);
+        if (glGetError() != GL_NO_ERROR) aniso = 0;
+        sw32(&tw, float_as_u32(aniso));
+        for (unsigned face = 0; face < faces; face++) {
+            GLenum image = faces > 1 ? GL_TEXTURE_CUBE_MAP_POSITIVE_X + face : target;
+            for (GLint lvl = 0; lvl < GLES_EGL_LEVELS; lvl++) {
+                GLESEGLLevel l, *kept;
+                bool generated;
+                g_autofree uint8_t *px = NULL;
+                const void *bytes = NULL;
+                uint32_t len = 0;
 
-            t = gles_native_texture(name, false);
-            if (!t) break;
-            l = t->level[lvl];
-            generated = l.generated;
-            if (!l.width && !(lvl == 0 && snap_es_drawable_level(name, &l))) continue;
-            if (gles_native_level_depth(l.format)) {
-                /* storage only, as a renderbuffer's */
-            } else if (!generated && l.shadow) {
-                bytes = l.shadow;
-                len = (uint32_t)((size_t)l.width * l.height * gles_native_level_bpp(l.format, l.type));
-            } else if (!generated) {
-                px = g_malloc((size_t)l.width * l.height * 4);
-                if (snap_es_read_level(target, name, lvl, l.width, l.height, px)) {
-                    bytes = px;
-                    len = l.width * l.height * 4;
-                    l.internal = l.format = GL_RGBA;
-                    l.type = GL_UNSIGNED_BYTE;
-                } else if (lvl > 0) {
-                    generated = true;
-                } else {
-                    fprintf(stderr, "[gles] snapshot: texture %u (0x%x/0x%x) can't be read; dropped\n", name,
-                            l.format, l.type);
-                    continue;
+                t = gles_native_texture(name, false);
+                kept = t ? snap_es_levels(t, image) : NULL;
+                if (!kept) break;
+                l = kept[lvl];
+                generated = l.generated;
+                if (!l.width && !(lvl == 0 && faces == 1 && snap_es_drawable_level(name, &l))) continue;
+                if (gles_native_level_depth(l.format)) {
+                    /* storage only, as a renderbuffer's */
+                } else if (!generated && l.shadow) {
+                    bytes = l.shadow;
+                    len = (uint32_t)((size_t)l.width * l.height * gles_native_level_bpp(l.format, l.type));
+                } else if (!generated) {
+                    px = g_malloc((size_t)l.width * l.height * 4);
+                    if (snap_es_read_level(image, name, lvl, l.width, l.height, px)) {
+                        bytes = px;
+                        len = l.width * l.height * 4;
+                        l.internal = l.format = GL_RGBA;
+                        l.type = GL_UNSIGNED_BYTE;
+                    } else if (lvl > 0) {
+                        generated = true;
+                    } else {
+                        fprintf(stderr, "[gles] snapshot: texture %u (0x%x/0x%x) can't be read; dropped\n", name,
+                                l.format, l.type);
+                        continue;
+                    }
                 }
+                sw32(&tw, lvl + 1);
+                sw32(&tw, image);
+                sw32(&tw, l.width);
+                sw32(&tw, l.height);
+                sw32(&tw, l.internal);
+                sw32(&tw, l.format);
+                sw32(&tw, l.type);
+                sw32(&tw, generated);
+                swbytes(&tw, bytes, len);
             }
-            sw32(&tw, lvl + 1);
-            sw32(&tw, l.width);
-            sw32(&tw, l.height);
-            sw32(&tw, l.internal);
-            sw32(&tw, l.format);
-            sw32(&tw, l.type);
-            sw32(&tw, generated);
-            swbytes(&tw, bytes, len);
         }
         sw32(&tw, 0);
     }
@@ -979,10 +1049,13 @@ static void snap_get_textures(SnapR *r, uint32_t version)
         GLuint name = sr32(r);
         GLenum target = sr32(r);
         GLint p[6];
+        GLfloat aniso = 0;
         bool generated = false;
 
         for (int k = 0; k < 6; k++) p[k] = sr32(r);
-        if (r->bad || !name || (target != GL_TEXTURE_2D && target != GL_TEXTURE_RECTANGLE_ARB)) {
+        if (version >= 9) aniso = u32_as_float(sr32(r));
+        if (r->bad || !name || (target != GL_TEXTURE_2D && target != GL_TEXTURE_RECTANGLE_ARB &&
+                                (version < 9 || target != GL_TEXTURE_CUBE_MAP))) {
             r->bad = true;
             break;
         }
@@ -996,14 +1069,19 @@ static void snap_get_textures(SnapR *r, uint32_t version)
         /* The level cap (gles_level_cap; kept by the bridge on an ES 1 host); states from before it have none. */
         if (p[5] != INT32_MIN)
             glTexParameteri(target, GL_TEXTURE_MAX_LEVEL, p[5]);
+        if (aniso >= 1) glTexParameterf(target, GL_TEXTURE_MAX_ANISOTROPY_EXT, aniso);
+        snap_drain("texture parameters");
         for (uint32_t lvl; (lvl = sr32(r)) && !r->bad;) {
+            GLenum image = version >= 9 ? sr32(r) : target;
             GLint wd = sr32(r), ht = sr32(r);
             GLenum internal = sr32(r), format = sr32(r), type = sr32(r);
             bool made = sr32(r);
             uint32_t len;
             const uint8_t *px = srbytes(r, &len);
 
-            if (lvl > GLES_EGL_LEVELS || wd <= 0 || ht <= 0 || wd > 4096 || ht > 4096) {
+            if (lvl > GLES_EGL_LEVELS || wd <= 0 || ht <= 0 || wd > 4096 || ht > 4096 ||
+                (target == GL_TEXTURE_CUBE_MAP ? image < GL_TEXTURE_CUBE_MAP_POSITIVE_X ||
+                 image > GL_TEXTURE_CUBE_MAP_NEGATIVE_Z : image != target)) {
                 r->bad = true;
                 break;
             }
@@ -1012,16 +1090,16 @@ static void snap_get_textures(SnapR *r, uint32_t version)
                 continue;
             }
             if (gles_native_level_depth(format) && !len &&
-                gles_charge_texture(target, lvl - 1, (uint64_t)wd * ht * gles_native_level_bpp(format, type))) {
+                gles_charge_texture(image, lvl - 1, (uint64_t)wd * ht * gles_native_level_bpp(format, type))) {
                 gles_tex_charge.table = NULL;
-                glTexImage2D(target, lvl - 1, internal, wd, ht, 0, format, type, NULL);
+                glTexImage2D(image, lvl - 1, internal, wd, ht, 0, format, type, NULL);
             } else if (px && len && (uint64_t)wd * ht * gles_native_level_bpp(format, type) == len &&
-                       gles_charge_texture(target, lvl - 1, len)) {
+                       gles_charge_texture(image, lvl - 1, len)) {
                 gles_tex_charge.table = NULL;
-                glTexImage2D(target, lvl - 1, internal, wd, ht, 0, format, type, px);
+                glTexImage2D(image, lvl - 1, internal, wd, ht, 0, format, type, px);
             }
         }
-        if (generated && target == GL_TEXTURE_2D) glGenerateMipmapEXT(target);
+        if (generated && (target == GL_TEXTURE_2D || target == GL_TEXTURE_CUBE_MAP)) glGenerateMipmapEXT(target);
         snap_drain("texture restore");
     }
 }
@@ -2207,6 +2285,7 @@ static void snap_put_context(SnapW *w, uint32_t handle, GLESHost *h, bool object
     snap_put_queries(w,h);
     snap_capture_gl(&s);
     swbytes(w, &s, sizeof(s));
+    snap_put_units(w, &s);
     if (objects) snap_put_objects(w, h);
     snap_put_framebuffers(w, h);
     snap_drain("framebuffers");
@@ -2368,7 +2447,11 @@ static void snap_use_program(GLESHost *h)
 #endif
     if (!snap_shaders()) return;
     host = h->program ? gles_glsl_host(h->program) : 0;
-    glUseProgram(host);
+    /* As the guest's glUseProgram does: a desktop context sizes points from gl_PointSize only with
+     * VERTEX_PROGRAM_POINT_SIZE and POINT_SPRITE on, and a restored one had neither until the guest used a program
+     * again (an ES 2 game's particles drew one pixel wide). */
+    if (host) gles_es2_use_program(host);
+    else glUseProgram(0);
     h->fetch_sampler = host ? glGetUniformLocation(host, "gles_fetch") : -1;
     h->fetch_size = host ? glGetUniformLocation(host, "gles_fetch_size") : -1;
     snap_drain("program");
@@ -2421,6 +2504,8 @@ static bool gles_snapshot_load(const uint8_t *p, size_t n)
         GLESHost *h;
         GLESCtxGL s;
         bool objects;
+        GLfloat bias[GLES_MAX_TEXUNITS];
+        uint32_t nbias;
 
         /* each handle once; the legacy context (0) once, first */
         if (handle ? g_hash_table_contains(gles_contexts, GUINT_TO_POINTER(handle)) : i != 0) {
@@ -2458,6 +2543,7 @@ static bool gles_snapshot_load(const uint8_t *p, size_t n)
         if (r.bad || !sp || len != sizeof(s)) { r.bad = true; break; }
         memcpy(&s, sp, sizeof(s));
         if (!snap_gl_ok(&s)) { r.bad = true; break; }
+        nbias = version >= 9 ? snap_get_units(&r, bias) : 0;
         gh_current = h;
         h->inited = false;
         if (!gles_platform_context_create()) {
@@ -2483,6 +2569,7 @@ static bool gles_snapshot_load(const uint8_t *p, size_t n)
         }
         snap_rebuild_host(h, version);
         snap_apply_gl(&s, true);
+        snap_apply_units(&s, nbias, bias);
         snap_restore_queries(h);
     }
     if (!r.bad) {

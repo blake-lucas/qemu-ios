@@ -38,12 +38,16 @@ typedef struct GLESEGLTexture {
     GLint min_filter, max_level;
     bool max_level_set;
     GLESEGLLevel level[GLES_EGL_LEVELS];
+    /* A cube map's levels, face by face from POSITIVE_X (GLES_EGL_LEVELS each); NULL until a face is specified. */
+    GLESEGLLevel *faces;
     struct GLESEGLTexture *next;
 } GLESEGLTexture;
 
 static void gles_egl_texture_free(GLESEGLTexture *texture)
 {
     for (unsigned i = 0; i < GLES_EGL_LEVELS; i++) free(texture->level[i].shadow);
+    for (unsigned i = 0; texture->faces && i < 6 * GLES_EGL_LEVELS; i++) free(texture->faces[i].shadow);
+    free(texture->faces);
     free(texture);
 }
 typedef struct GLESEGLTextures {
