@@ -73,6 +73,8 @@ _qemu_ios_ui_touch
 _qemu_ios_ui_modem_set
 _qemu_ios_ui_modem_status
 _qemu_ios_ui_modem_free
+_qemu_ios_ui_gps_fix
+_qemu_ios_ui_gps_session
 _qemu_ios_ui_touch2
 _qemu_ios_ui_button
 _qemu_ios_ui_input_sequence

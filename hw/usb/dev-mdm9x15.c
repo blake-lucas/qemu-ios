@@ -1009,6 +1009,26 @@ static uint8_t mdm_pds_tracking_state(const MDM9x15State *s)
     return s->pds_enabled && s->pds_autotracking ? 2 : 1;
 }
 
+/* A native PDS session wants fixes: the receiver is enabled for automatic tracking, not forced off, and a
+ * client is subscribed to position reports (the same test mdm_qmi_events applies before sending one). */
+static bool mdm_pds_session(void *opaque)
+{
+    MDM9x15State *s = opaque;
+
+    if (!s->pds_enabled || !s->pds_autotracking || s->pds_force_off) {
+        return false;
+    }
+    for (unsigned iface = 0; iface <= MDM_INTERFACES; iface++) {
+        for (unsigned cid = 1; cid < 256; cid++) {
+            if (s->pds_client[iface][cid] &&
+                (s->pds_events[iface][cid] & (7 | MDM_PDS_SV_IN_FIX))) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 /* PDS State indication20 has the same TLV1 as the corresponding query.
  * iOS independently checks queried AND reported state; neither replaces the
  * other. Send asynchronously after request replies, with bounded retry. */
@@ -4063,6 +4083,8 @@ static void mdm_realize(USBDevice *dev, Error **errp)
     s->baseband->bb.call_opaque = s;
     s->baseband->bb.sms_event = mdm_wms_received;
     s->baseband->bb.sms_opaque = s;
+    s->baseband->bb.gps.session_hook = mdm_pds_session;
+    s->baseband->bb.gps.session_opaque = s;
     s->serial = g_new0(MdmSerial, 1);
     mdm_serial_router_defaults(s->serial);
     s->serial->rx = g_byte_array_new();
@@ -4084,6 +4106,10 @@ static void mdm_unrealize(USBDevice *dev)
     for (unsigned i = 0; i < G_N_ELEMENTS(s->bsp_files); i++) {
         g_clear_pointer(&s->bsp_files[i].staging, g_byte_array_unref);
         g_clear_pointer(&s->bsp_files[i].committed, g_byte_array_unref);
+    }
+    if (s->baseband && s->baseband->bb.gps.session_opaque == s) {
+        s->baseband->bb.gps.session_hook = NULL;
+        s->baseband->bb.gps.session_opaque = NULL;
     }
     if (s->baseband && s->baseband->bb.call_opaque == s) {
         s->baseband->bb.call_event = NULL;

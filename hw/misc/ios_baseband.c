@@ -530,6 +530,12 @@ static char *iosbb_get_gps_fix(Object *obj, Error **errp)
     return g_strdup(buf);
 }
 
+/* gps-session: whether the guest wants fixes now (ios_bb_gps_session). Read-only. */
+static bool iosbb_get_gps_session(Object *obj, Error **errp)
+{
+    return ios_bb_gps_session(&IOS_BASEBAND(obj)->bb.gps);
+}
+
 static void iosbb_set_gps_fix(Object *obj, const char *value, Error **errp)
 {
     IosBasebandState *s = IOS_BASEBAND(obj);
@@ -1181,6 +1187,9 @@ static void iosbb_instance_init(Object *obj)
         "The GPS receiver's position, reported where the modem has one (gps=on): "
         "\"lat,lon[,alt[,speed[,course[,accuracy]]]]\" "
         "in degrees, meters above the ellipsoid, m/s, degrees (-1 unknown) and meters; \"\" = no fix");
+    object_property_add_bool(obj, "gps-session", iosbb_get_gps_session, NULL);
+    object_property_set_description(obj, "gps-session",
+        "Whether the guest has a GPS session asking for fixes now (gps=on only)");
 
     object_property_add_str(obj, "call-state", iosbb_get_call_state, NULL);
     object_property_set_description(obj, "call-state",

@@ -58,6 +58,16 @@ Checked: on n88ap-8C148a CoreLocation in the guest (contrib/it-location's probe)
 course, and Maps' Locate Me puts the blue dot at Apple Park; test-ios-baseband's GPS section reads the reports back as
 locationd does.
 
+## Whether the guest is asking (`gps-session`)
+
+A host with its own position source (Android's Live GPS) runs it only while iOS wants fixes. The read-only
+`gps-session` property (and the status JSON's `gps-session`) is true while a +XLSR session runs on the 3GS
+(`at+xlsr=` until `at+xlsrstop` or a baseband reset) and, on the iPhone 5, while PDS automatic tracking is enabled, not
+forced off, with a client subscribed to position reports (the test `mdm_qmi_events` applies before sending one).
+It is derived from that state on every read, so it holds after a state load or a modem reset without a flag of its
+own. The host API reads it with `qemu_ios_ui_gps_session()` (1, 0, -1 without a receiver, -2 before the first
+refresh) and sets the fix with `qemu_ios_ui_gps_fix()`, which leaves the Carrier panel's `error` alone (API 2.6).
+
 ## The iPhone 4: why not
 
 The BCM4750 is a measurement-engine-only part. Everything above the RF correlators runs on the AP inside locationd:
