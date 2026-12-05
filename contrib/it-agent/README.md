@@ -48,7 +48,7 @@ or a negative errno.
 | statusbar | | UIKit's status bar override data, laid out by the host for the firmware | | `+[UIStatusBarServer postStatusBarOverrideData:]` (4.2 to 7.1.2); SpringBoard takes it only from a process with `com.apple.UIKit.status-bar-override-allow` (`it_agent-entitlements.xml`). Each post replaces the last; zeros clear it. v4 |
 | statusbarget | `override SIZE` or `data SIZE` | | SIZE bytes (at most 4096) | what SpringBoard's status bar server holds: `+[UIStatusBarServer getStatusBarOverrideData]`, the overrides last posted (zeros once SpringBoard restarts), or `getStatusBarData`, the data it publishes with them merged in (4.2 to 7.1.2). v5 |
 | signal | `SIG PID` | | | kill(2): stock iOS has no kill command (SIG 0 checks the pid). v6 |
-| type, backspace, uidump | | UTF-8 text (type) | | routed to it_typein in the foreground app |
+| type, backspace, uidump | | UTF-8 text (type); a decimal count (backspace, serial 50: no body deletes one character, at most 1000) | | routed to it_typein in the foreground app |
 | exec | shell command | stdin | stdout+stderr | **deprecated**: needs `/bin/sh`, which a no-shell image lacks; kept only for old hosts |
 
 `kill` (v1) is gone: it shelled out to `killall`. Restart a daemon or SpringBoard
