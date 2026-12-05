@@ -2202,6 +2202,8 @@ int qemu_ios_portable_motion(const QemuIosPortableMotion *m)
 #define PORTABLE_KEY_GAP_MS 12
 
 static GMutex portable_key_lock;
+static GCond portable_key_cond;
+static unsigned portable_key_ops_done;                /* plug-ins and plug-outs the machine has finished */
 static uint16_t portable_key_ring[PORTABLE_KEY_RING]; /* bit 8: down; low byte: the usage */
 static unsigned portable_key_head, portable_key_count;
 static QEMUTimer *portable_key_timer;
@@ -2327,13 +2329,31 @@ static void portable_keyboard_bh(void *opaque)
         fprintf(stderr, "[keyboard] %s\n", error_get_pretty(err));
         error_free(err);
     }
+    g_mutex_lock(&portable_key_lock);
+    portable_key_ops_done++;
+    g_cond_broadcast(&portable_key_cond);
+    g_mutex_unlock(&portable_key_lock);
 }
+
+static unsigned portable_key_ops_asked;
 
 int qemu_ios_portable_hardware_keyboard(bool attached)
 {
     if (!qemu_ios_ui_ready()) return QEMU_IOS_NOT_READY;
     if (!portable_has_usb_keyboard) return QEMU_IOS_UNSUPPORTED;
+    g_mutex_lock(&portable_key_lock);
+    unsigned ticket = ++portable_key_ops_asked;
+    g_mutex_unlock(&portable_key_lock);
     aio_bh_schedule_oneshot(qemu_get_aio_context(), portable_keyboard_bh, (void *)(uintptr_t)attached);
+    /* From a host thread the call returns once the machine has done it (3 s at most): a save state taken with the
+     * keyboard plugged in can't be loaded into a machine that boots without it, so the host takes it out and waits. */
+    if (!bql_locked()) {
+        gint64 until = g_get_monotonic_time() + 3 * G_TIME_SPAN_SECOND;
+        g_mutex_lock(&portable_key_lock);
+        while ((int)(portable_key_ops_done - ticket) < 0 && g_cond_wait_until(&portable_key_cond, &portable_key_lock, until)) {
+        }
+        g_mutex_unlock(&portable_key_lock);
+    }
     return QEMU_IOS_QUEUED;
 }
 
