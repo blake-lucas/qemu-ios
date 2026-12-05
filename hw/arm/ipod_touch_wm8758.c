@@ -8,8 +8,9 @@
  * read-back, so recv answers 0xff like an undriven bus.
  *
  * The kernel's driver needs the codec to ACK its setup writes before it
- * publishes the IOAudio device mediaserverd waits for; the analog side
- * (headphone output) is not modeled.
+ * publishes the IOAudio device mediaserverd waits for. Of the analog side only
+ * the headphone output's level is modeled (wm8758_headphone_gain), which the
+ * iPod touch 1G's host voice plays at while headphones are in.
  *
  * The codec masters the I2S frame clock (its DT audio-data's TX config has
  * bit 20 set, the Samsung I2S's external clock; see hw/arm/s5l8930_i2s.c),
@@ -24,18 +25,21 @@
  * and plays); as the slave the codec drives no clock.
  */
 #include "qemu/osdep.h"
+#include <math.h>
 #include "hw/i2c/i2c.h"
 #include "hw/core/qdev-clock.h"
 #include "hw/core/qdev-properties.h"
 #include "migration/vmstate.h"
 #include "qom/object.h"
+#include "hw/arm/ipod_touch_wm8758.h"
 
-#define TYPE_WM8758 "wm8758"
 OBJECT_DECLARE_SIMPLE_TYPE(WM8758State, WM8758)
 
 #define WM8758_NREGS 64
+#define WM8758_POWER2    2      /* ROUT1EN 8, LOUT1EN 7: the headphone drivers */
 #define WM8758_CLOCK_GEN 6      /* CLKSEL 8, MCLKDIV 7:5, MS 0 */
 #define WM8758_PLL_N     36     /* PRESCALE 4, N 3:0; K in 37 (5:0), 38, 39 */
+#define WM8758_LOUT1     52     /* HPVU 8, ZC 7, MUTE 6, VOL 5:0; ROUT1 is 53 */
 
 struct WM8758State {
     I2CSlave i2c;
@@ -64,6 +68,27 @@ static unsigned wm8758_lrclk(const uint16_t *reg, uint32_t mclk_hz)
     }
     sysclk = sysclk * 2 / mclkdiv2[clk >> 5 & 7];
     return (sysclk + (128ull << 24)) / (256ull << 24);
+}
+
+/*
+ * LOUT1/ROUT1 (R52/R53) VOL is 1 dB a step, 0x39 for 0 dB (-57 to +6 dB); bit 6
+ * mutes. 4B1 enables both drivers (R2 0x180) at boot. mediaserverd then sets
+ * the level from the jack's detect (the machine's "headphones"): with nothing
+ * in it, muted (0x0c0); with headphones, its volume (0x083, -54 dB, then
+ * 0x097, -34 dB, after the first lock), where Beeps and key clicks play.
+ * ponytail: HPVU's latch (a level applies once either side is written with
+ * bit 8) and the DAC's digital volume (R11/R12, never written by 1.x) are not
+ * modeled.
+ */
+double wm8758_headphone_gain(void *codec, unsigned channel)
+{
+    WM8758State *s = WM8758(codec);
+    uint16_t out = s->reg[WM8758_LOUT1 + (channel & 1)];
+
+    if (!(s->reg[WM8758_POWER2] & (channel & 1 ? 0x100 : 0x80)) || (out & 0x40)) {
+        return 0;
+    }
+    return pow(10.0, ((int)(out & 0x3f) - 0x39) / 20.0);
 }
 
 static int wm8758_event(I2CSlave *i2c, enum i2c_event event)
