@@ -591,45 +591,11 @@ void qemu_ios_ui_powerdown(void) { schedule_qmp(qmp_system_powerdown); }
 void qemu_ios_ui_quit(void)      { schedule_qmp(qmp_quit); }
 
 /* --- hardware keyboard ------------------------------------------------------ */
-#include "hw/core/qdev.h"
-#include "hw/core/qdev-properties.h"
-#include "hw/usb/usb.h"
 
-static BusState *keyboard_bus(void)
-{
-    return BUS(object_resolve_path_type("usb-bus.0", TYPE_USB_BUS, NULL));
-}
-
-static void hardware_keyboard_bh(void *opaque)
-{
-    bool attach = (uintptr_t)opaque;
-    Object *kbd = object_resolve_path_type("", "usb-kbd", NULL);
-    Error *err = NULL;
-
-    if (!attach && kbd) {
-        qdev_unplug(DEVICE(kbd), &err);
-    } else if (attach && !kbd) {
-        BusState *bus = keyboard_bus();
-        DeviceState *dev = bus ? qdev_new("usb-kbd") : NULL;
-        if (dev) {
-            /* As the app's -device line: 4.x's dock port grants a 50 mA budget, so 100 mA is refused. */
-            qdev_prop_set_uint32(dev, "max-power", 20);
-            qdev_realize_and_unref(dev, bus, &err);
-        }
-    }
-    if (err) {
-        fprintf(stderr, "[keyboard] %s\n", error_get_pretty(err));
-        error_free(err);
-    }
-}
-
+/* The USB keyboard is the portable engine's (qemu-ios-ui.c): the same plug-in for the Mac app and the others. */
 bool qemu_ios_ui_hardware_keyboard(bool attached)
 {
-    if (!qemu_ios_ui_ready() || !keyboard_bus()) {
-        return false;
-    }
-    aio_bh_schedule_oneshot(qemu_get_aio_context(), hardware_keyboard_bh, (void *)(uintptr_t)attached);
-    return true;
+    return qemu_ios_portable_hardware_keyboard(attached) == QEMU_IOS_QUEUED;
 }
 
 /* --- network restrict flip ----------------------------------------------- */
