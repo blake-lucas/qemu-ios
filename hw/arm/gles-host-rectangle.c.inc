@@ -245,6 +245,107 @@ static bool gles_native_anisotropy_geti(GLenum target, GLenum pname, GLint *valu
     return true;
 }
 
+/*
+ * GL_TEXTURE_MAX_LEVEL (APPLE_texture_max_level on the device). The bridge caps it at the highest level a guest
+ * uploaded (gles-host.c, gles_level_cap) so a texture with only level 0 and a mipmapping min filter, GL's default,
+ * samples level 0 as on the device instead of being incomplete. ES 1.1 has no MAX_LEVEL: Adreno's ES1 context
+ * refuses it, and the incomplete texture drew untextured, Fish Soccer's kick as a white square (issue 34). Where the
+ * host refuses it, the value and the guest's min filter are kept on the texture here and the host gets the min
+ * filter that samples the same levels: the guest's own unless the cap leaves the chain short, then its non-mipmapping
+ * form (exact for a cap at 0, the case the bridge makes). Gets answer the guest's values.
+ */
+static bool gles_native_max_level_kept(void) {
+    static int kept[3] = {-1, -1,
+                          -1}; /* one driver per worker process: its answer per API is the same for every context */
+    int api = gles_egl_current->api;
+    if (api < 1 || api > 2)
+        return false;
+    if (kept[api] < 0) {
+        GLint value = 1000;
+        gles_native_save_errors();
+        glGetTexParameteriv(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, &value);
+        kept[api] = glGetError() != GL_NO_ERROR;
+        for (unsigned i = 0; i < 8 && glGetError() != GL_NO_ERROR; i++) {
+        }
+        fprintf(stderr, "[gles-egl] GLES%d GL_TEXTURE_MAX_LEVEL: %s\n", api,
+                kept[api] ? "not on this host, kept by the bridge (min filter without mipmaps past it)" : "host");
+    }
+    return kept[api];
+}
+static GLint gles_native_min_filter(const GLESEGLTexture *texture) {
+    if (texture->min_filter)
+        return texture->min_filter;
+    return texture->target == GL_TEXTURE_RECTANGLE_ARB ? GL_LINEAR : GL_NEAREST_MIPMAP_LINEAR;
+}
+/* The bound texture's host min filter from its kept values; the texture is bound natively (an upload, or
+ * gles_native_texture_start). */
+static void gles_native_max_level_apply(GLESEGLTexture *texture, GLenum native_target) {
+    GLint min = gles_native_min_filter(texture);
+    if (texture->max_level_set && min != GL_NEAREST && min != GL_LINEAR) {
+        unsigned top = 0;
+        for (unsigned w = texture->level[0].width, h = texture->level[0].height; w > 1 || h > 1; w >>= 1, h >>= 1)
+            top++;
+        /* A level 0 not tracked here (a cube map's faces): only a cap at 0 is known to leave the chain short. */
+        bool short_chain = texture->level[0].width ? (unsigned)texture->max_level < top : texture->max_level <= 0;
+        if (short_chain)
+            min = min == GL_NEAREST_MIPMAP_NEAREST || min == GL_NEAREST_MIPMAP_LINEAR ? GL_NEAREST : GL_LINEAR;
+    }
+    glTexParameteri(native_target, GL_TEXTURE_MIN_FILTER, min);
+}
+static bool gles_native_max_level_set(GLenum target, GLenum pname, GLint value) {
+    if ((pname != GL_TEXTURE_MAX_LEVEL && pname != GL_TEXTURE_MIN_FILTER) || !gles_native_max_level_kept())
+        return false;
+    GLESEGLTexture *texture = gles_native_bound_texture(target);
+    if (!texture) {
+        gles_native_error(GL_INVALID_ENUM);
+        return true;
+    }
+    if (pname == GL_TEXTURE_MAX_LEVEL) {
+        if (value < 0) {
+            gles_native_error(GL_INVALID_VALUE);
+            return true;
+        }
+        texture->max_level = value;
+        texture->max_level_set = true;
+    } else if (value == GL_NEAREST || value == GL_LINEAR || value == GL_NEAREST_MIPMAP_NEAREST ||
+               value == GL_LINEAR_MIPMAP_NEAREST || value == GL_NEAREST_MIPMAP_LINEAR ||
+               value == GL_LINEAR_MIPMAP_LINEAR) {
+        texture->min_filter = value;
+    } else {
+        gles_native_error(GL_INVALID_ENUM);
+        return true;
+    }
+    GLuint old = gles_native_texture_start(target);
+    gles_native_max_level_apply(texture, gles_native_target(target));
+    gles_native_texture_finish(target, old);
+    return true;
+}
+static bool gles_native_max_level_get(GLenum target, GLenum pname, GLint *value) {
+    if ((pname != GL_TEXTURE_MAX_LEVEL && pname != GL_TEXTURE_MIN_FILTER) || !gles_native_max_level_kept())
+        return false;
+    GLESEGLTexture *texture = gles_native_bound_texture(target);
+    if (!texture)
+        gles_native_error(GL_INVALID_ENUM);
+    else if (pname == GL_TEXTURE_MAX_LEVEL)
+        *value = texture->max_level_set ? texture->max_level : 1000;
+    else
+        *value = gles_native_min_filter(texture);
+    return true;
+}
+static bool gles_native_max_level_getf(GLenum target, GLenum pname, GLfloat *value) {
+    GLint i;
+    if (!gles_native_max_level_get(target, pname, &i))
+        return false;
+    if (gles_native_bound_texture(target))
+        *value = (GLfloat)i;
+    return true;
+}
+/* A level 0 (re)specified changes how long a full chain is. */
+static void gles_native_max_level_level0(GLESEGLTexture *texture, GLenum native_target) {
+    if (texture->max_level_set && gles_native_max_level_kept())
+        gles_native_max_level_apply(texture, native_target);
+}
+
 #define NATIVE_TEXTURE_PARAMETER(name, value_type, kept) \
 static void gles_native_##name(GLenum target, GLenum pname, value_type value) \
 { \
@@ -253,14 +354,26 @@ static void gles_native_##name(GLenum target, GLenum pname, value_type value) \
     name(gles_native_target(target),pname,value); \
     gles_native_texture_finish(target,old); \
 }
-NATIVE_TEXTURE_PARAMETER(glTexParameteri, GLint, gles_native_anisotropy_set(target,pname,(GLfloat)value))
-NATIVE_TEXTURE_PARAMETER(glTexParameterf, GLfloat, gles_native_anisotropy_set(target,pname,value))
+NATIVE_TEXTURE_PARAMETER(glTexParameteri, GLint,
+                         gles_native_anisotropy_set(target, pname, (GLfloat)value) ||
+                             gles_native_max_level_set(target, pname, value))
+NATIVE_TEXTURE_PARAMETER(glTexParameterf, GLfloat,
+                         gles_native_anisotropy_set(target, pname, value) ||
+                             gles_native_max_level_set(target, pname, (GLint)value))
 NATIVE_TEXTURE_PARAMETER(glTexParameteriv, const GLint *,
-                         pname==GL_TEXTURE_MAX_ANISOTROPY_EXT && gles_native_anisotropy_set(target,pname,(GLfloat)value[0]))
+                         (pname == GL_TEXTURE_MAX_ANISOTROPY_EXT &&
+                          gles_native_anisotropy_set(target, pname, (GLfloat)value[0])) ||
+                             gles_native_max_level_set(target, pname, value[0]))
 NATIVE_TEXTURE_PARAMETER(glTexParameterfv, const GLfloat *,
-                         pname==GL_TEXTURE_MAX_ANISOTROPY_EXT && gles_native_anisotropy_set(target,pname,value[0]))
-NATIVE_TEXTURE_PARAMETER(glGetTexParameteriv, GLint *, gles_native_anisotropy_geti(target,pname,value))
-NATIVE_TEXTURE_PARAMETER(glGetTexParameterfv, GLfloat *, gles_native_anisotropy_get(target,pname,value))
+                         (pname == GL_TEXTURE_MAX_ANISOTROPY_EXT &&
+                          gles_native_anisotropy_set(target, pname, value[0])) ||
+                             gles_native_max_level_set(target, pname, (GLint)value[0]))
+NATIVE_TEXTURE_PARAMETER(glGetTexParameteriv, GLint *,
+                         gles_native_anisotropy_geti(target, pname, value) ||
+                             gles_native_max_level_get(target, pname, value))
+NATIVE_TEXTURE_PARAMETER(glGetTexParameterfv, GLfloat *,
+                         gles_native_anisotropy_get(target, pname, value) ||
+                             gles_native_max_level_getf(target, pname, value))
 #undef NATIVE_TEXTURE_PARAMETER
 
 /* Copy calls use the same logical target selection as uploads. */
