@@ -521,6 +521,29 @@ bool qemu_ios_ui_gps_fix(const char *fix)
     return true;
 }
 
+static void wifi_bssid_bh(void *opaque)
+{
+    char *bssid = opaque;
+    Error *err = NULL;
+
+    object_property_set_str(OBJECT(qdev_get_machine()), "wifi-bssid", bssid, &err);
+    if (err) {
+        fprintf(stderr, "[wifi] bssid \"%s\" refused: %s\n", bssid, error_get_pretty(err));
+        error_free(err);
+    }
+    g_free(bssid);
+}
+
+bool qemu_ios_ui_wifi_bssid(const char *bssid)
+{
+    if (!bssid || !qemu_ios_ui_ready() ||
+        !object_property_find(OBJECT(qdev_get_machine()), "wifi-bssid")) {
+        return false;
+    }
+    aio_bh_schedule_oneshot(qemu_get_aio_context(), wifi_bssid_bh, g_strdup(bssid));
+    return true;
+}
+
 static void gps_session_bh(void *opaque)
 {
     Object *modem = modem_object();
