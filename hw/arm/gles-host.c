@@ -7876,9 +7876,9 @@ static char *gles_glsl_hoist_extensions(const char *src)
 }
 
 /*
- * Stray tokens after #else and #endif, blanked. GLSL ES 1.00 allows only a comment after either. Mesa refuses the
- * compile, and so, by the reporter's screenshots, does Adreno; C preprocessors only warn, and Apple's compiler must
- * have taken it, since Backstab shipped its Glitch engine's textured fragment shader with `#endif]`. With that shader
+ * Stray tokens after #else and #endif, blanked. GLSL ES 1.00 allows only a comment after either. Mesa, NVIDIA and
+ * Adreno refuse the compile; C preprocessors only warn, and Apple's compiler must have taken it, since Backstab
+ * shipped its Glitch engine's textured fragment shader with `#endif]`. With that shader
  * failed, every glyph quad of the game's text and minimap drew a pink outline (GitHub issue 40). Each stray character
  * becomes a space, so compile errors keep their lines and columns; comments stay. NULL when nothing changes.
  */

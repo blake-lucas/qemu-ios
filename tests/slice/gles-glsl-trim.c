@@ -1,8 +1,8 @@
 /* gles_glsl_trim_directives: stray tokens after #else and #endif become spaces, the way Apple's compiler ignored
  * them; everything else stays byte for byte.
  *
- * Backstab (GitHub issue 40) ships the Glitch engine's textured fragment shader with `#endif]`. Mesa and Adreno
- * refused it, and the game's text and minimap drew a pink outline around every quad.
+ * Backstab (GitHub issue 40) ships the Glitch engine's textured fragment shader with `#endif]`. Mesa, NVIDIA and
+ * Adreno refused it, and the game's text and minimap drew a pink outline around every quad.
  * With a file argument the test prints that file trimmed instead, to feed a real compiler.
  *
  * SLICE hw/arm/gles-host.c fn gles_glsl_scan gles_glsl_trim_directives
