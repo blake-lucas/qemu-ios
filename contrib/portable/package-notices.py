@@ -19,7 +19,8 @@ NDK_NOTICES = {
     'toolchains/llvm/prebuilt/linux-x86_64/sysroot/NOTICE': '2905ac5c59628352af990c748a8f4c3675a04f36eca7914612e3068661d2c6a6',
 }
 ARCHIVES = {
-    'ffmpeg': {'libavcodec.a', 'libavutil.a'},
+    'ffmpeg': {'libavcodec.a', 'libavformat.a', 'libavutil.a', 'libswresample.a', 'libswscale.a'},
+    'x264': {'libx264.a'},
     'glib': {'libglib-2.0.a', 'libgobject-2.0.a', 'libgio-2.0.a'},
     'pcre2': {'libpcre2-8.a'}, 'pixman': {'libpixman-1.a'},
     'proxy-libintl': {'libintl.a'}, 'libffi': {'libffi.a'},

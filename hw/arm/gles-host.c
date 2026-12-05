@@ -1099,6 +1099,9 @@ static bool gles_index_range;
 /* LT_GLES_GLSL_HOIST=off leaves late #extension directives where the app put them (gles_glsl_hoist_extensions), for
  * same-binary A/B runs. */
 static bool gles_glsl_hoist;
+/* LT_GLES_GLSL_TRIM=off leaves stray tokens after #else and #endif (gles_glsl_trim_directives), for same-binary A/B
+ * runs. */
+static bool gles_glsl_trim;
 /* Focused wall timings, independent of per-draw and live capture timers. */
 static bool gles_context_prof;
 static bool gles_present_prof;
@@ -1144,6 +1147,8 @@ static void gles_read_switches(void)
     gles_index_range = !v || (strcmp(v, "off") && strcmp(v, "0"));
     v = getenv("LT_GLES_GLSL_HOIST");
     gles_glsl_hoist = !v || (strcmp(v, "off") && strcmp(v, "0"));
+    v = getenv("LT_GLES_GLSL_TRIM");
+    gles_glsl_trim = !v || (strcmp(v, "off") && strcmp(v, "0"));
     v = getenv("LT_GLES_CONTEXT_PROF");
     gles_context_prof = v && strcmp(v, "off") && strcmp(v, "0");
     v = getenv("LT_GLES_PRESENT_PROF");
@@ -4204,6 +4209,38 @@ static GLenum gles_texture_object(uint32_t target)
 }
 
 /*
+ * Cap GL_TEXTURE_MAX_LEVEL at the highest level uploaded, so a texture keeps sampling what it was given whatever its
+ * min filter asks for (see the glTexImage2D case for why). Every upload that specifies a level calls it: plain,
+ * PVRTC and paletted alike. Fish Soccer's loader uploads its kick-burst sprite as one PVRTC level and never sets a
+ * filter, so it kept GL's default NEAREST_MIPMAP_LINEAR and, uncapped, drew as a white square (issue 34). Android's
+ * ES 1 context has no MAX_LEVEL; gles-host-rectangle.c.inc keeps it there and filters to match.
+ *
+ * An ES 1 texture with GL_GENERATE_MIPMAP on gets its whole chain from the level-0 upload, so it is complete: it is
+ * left uncapped (lifted to GL's default if an earlier upload capped it), or the cap would hide the chain it samples.
+ */
+static void gles_level_cap(uint32_t target, uint32_t level)
+{
+    GLenum object = gles_texture_object(target);
+    GLint cap = 0;
+
+    glGetTexParameteriv(object, GL_TEXTURE_MAX_LEVEL, &cap);
+    if (gh.api_version != 2 && object == GL_TEXTURE_2D) {
+        GLint generate = 0;
+
+        glGetTexParameteriv(object, GL_GENERATE_MIPMAP, &generate);
+        if (generate) {
+            if (cap != 1000) {
+                glTexParameteri(object, GL_TEXTURE_MAX_LEVEL, 1000);
+            }
+            return;
+        }
+    }
+    if ((GLint)level > cap || (level == 0 && (object == GL_TEXTURE_2D || cap == 1000))) {
+        glTexParameteri(object, GL_TEXTURE_MAX_LEVEL, (GLint)level);
+    }
+}
+
+/*
  * EXT_texture_filter_anisotropic on a desktop host without it. The front end lists the extension for every guest GPU,
  * and iOS 10's CoreAnimation sets 8 on its layer textures, but a host without it (Mesa 20.3's llvmpipe, Debian 11's)
  * refuses TEXTURE_MAX_ANISOTROPY with INVALID_ENUM, which reached the guest's glGetError: Zombie Crisis 3D took such
@@ -4351,9 +4388,7 @@ static void gles_debug_texture(GLenum target)
         glTexImage2D(faces == 6 ? GL_TEXTURE_CUBE_MAP_POSITIVE_X + f : target, 0, GL_RGBA,
                      1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, magenta);
     }
-#ifndef GLES_HOST_EGL_ES
     glTexParameteri(object, GL_TEXTURE_MAX_LEVEL, 0);
-#endif
     while (glGetError() != GL_NO_ERROR) {
         /* the guest's error is the refusal's, not this paint's */
     }
@@ -6039,13 +6074,11 @@ static int64_t gles_generate_mipmap(uint32_t target)
         return gles_reject(GL_INVALID_ENUM);
     }
     gles_texture_begin();
-    /* The level-0 upload capped MAX_LEVEL at 0 (below); desktop GL generates and samples no level past the cap,
+    /* The level-0 upload capped MAX_LEVEL at 0 (gles_level_cap); GL generates and samples no level past the cap,
      * so lift it to GL's default: the chain this makes is complete. */
-#ifndef GLES_HOST_EGL_ES
     GLESPVRTC *storage = target == GL_TEXTURE_2D ? gles_pvrtc_texture(false) : NULL;
     glTexParameteri(target, GL_TEXTURE_MAX_LEVEL,
                     storage && storage->immutable_levels ? storage->immutable_levels - 1 : 1000);
-#endif
     glGenerateMipmapEXT(target);
     GLenum error = glGetError();
     if (error) {
@@ -6133,7 +6166,11 @@ static int64_t gles_pvrtc_upload(CPUState *cpu, uint32_t target, uint32_t level,
         GLenum internal = (format == PVRTC_RGB_2BPP || format == PVRTC_RGB_4BPP) ? GL_RGB : GL_RGBA;
         glTexImage2D(target, level, internal, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, dst);
     }
-    return gles_texture_end(target, level, (GLESPVRTCLevel){ w, h, format });
+    if (gles_texture_end(target, level, (GLESPVRTCLevel){w, h, format}))
+        return -1;
+    if (!replace)
+        gles_level_cap(target, level);
+    return 0;
 }
 
 /* IOSurface-backed textures are aliases of guest memory. Upload on bind;
@@ -7943,6 +7980,84 @@ static char *gles_glsl_hoist_extensions(const char *src)
     return g_string_free(out, false);
 }
 
+/*
+ * Stray tokens after #else and #endif, blanked. GLSL ES 1.00 allows only a comment after either. Mesa, NVIDIA and
+ * Adreno refuse the compile; C preprocessors only warn, and Apple's compiler must have taken it, since Backstab
+ * shipped its Glitch engine's textured fragment shader with `#endif]`. With that shader
+ * failed, every glyph quad of the game's text and minimap drew a pink outline (GitHub issue 40). Each stray character
+ * becomes a space, so compile errors keep their lines and columns; comments stay. NULL when nothing changes.
+ */
+static char *gles_glsl_trim_directives(const char *src)
+{
+    char *out = NULL;
+    bool comment = false;
+
+    for (const char *p = src; *p;) {
+        const char *eol = strchr(p, '\n');
+        const char *end = eol ? eol : p + strlen(p);
+        const char *t = p;
+
+        for (;;) {                              /* blanks and whole comments before a '#' */
+            if (comment) {
+                while (t + 1 < end && !(t[0] == '*' && t[1] == '/')) {
+                    t++;
+                }
+                if (t + 1 >= end) {
+                    t = end;
+                    break;
+                }
+                comment = false;
+                t += 2;
+            }
+            while (t < end && g_ascii_isspace(*t)) {
+                t++;
+            }
+            if (t + 1 < end && t[0] == '/' && t[1] == '*') {
+                comment = true;
+                t += 2;
+                continue;
+            }
+            break;
+        }
+        if (t < end && *t == '#') {
+            const char *d = t + 1, *w;
+
+            while (d < end && (*d == ' ' || *d == '\t')) {
+                d++;
+            }
+            w = d;
+            while (w < end && (g_ascii_isalnum(*w) || *w == '_')) {
+                w++;
+            }
+            if ((w - d == 4 && !strncmp(d, "else", 4)) || (w - d == 5 && !strncmp(d, "endif", 5))) {
+                for (t = w; t < end; t++) {
+                    if (comment) {
+                        if (t + 1 < end && t[0] == '*' && t[1] == '/') {
+                            comment = false;
+                            t++;
+                        }
+                    } else if (t + 1 < end && t[0] == '/' && t[1] == '/') {
+                        break;
+                    } else if (t + 1 < end && t[0] == '/' && t[1] == '*') {
+                        comment = true;
+                        t++;
+                    } else if (!g_ascii_isspace(*t)) {
+                        if (!out) {
+                            out = g_strdup(src);
+                        }
+                        out[t - src] = ' ';
+                    }
+                }
+                p = eol ? eol + 1 : end;
+                continue;
+            }
+        }
+        gles_glsl_scan(t, end, &comment);
+        p = eol ? eol + 1 : end;
+    }
+    return out;
+}
+
 /* ES GLSL 1.00 -> desktop GLSL 1.20: drop #version and precision statements,
  * and define the precision qualifiers away.
  *
@@ -8924,8 +9039,8 @@ static GHashTable **gles_uloc_table(void)
 }
 
 /* The guest's own text of each shader, for glGetShaderSource and SHADER_SOURCE_LENGTH: the host holds the text after
- * gles_glsl_hoist_extensions and, on the desktop, the GLSL 1.20 translation. Not in snapshots, so a restored shader
- * answers with the host's text. */
+ * gles_glsl_trim_directives, gles_glsl_hoist_extensions and, on the desktop, the GLSL 1.20 translation. Not in
+ * snapshots, so a restored shader answers with the host's text. */
 static GHashTable **gles_glsl_source_table(void)
 {
     return gh.group ? &gh.group->glsl_source : &gh.glsl_source;
@@ -9166,11 +9281,16 @@ static bool gles_es2_call(CPUState *cpu, uint32_t slot, uint32_t argc,
             }
             g_hash_table_insert(*sources, GUINT_TO_POINTER(ga[0]), g_strdup(src->str));
         }
-        g_autofree char *hoisted = gles_glsl_hoist ? gles_glsl_hoist_extensions(src->str) : NULL;
+        g_autofree char *trimmed = gles_glsl_trim ? gles_glsl_trim_directives(src->str) : NULL;
+        if (trimmed) {
+            fprintf(stderr, "[gles] ES2 shader %u: stray tokens after #else/#endif dropped\n", ga[0]);
+        }
+        const char *text = trimmed ? trimmed : src->str;
+        g_autofree char *hoisted = gles_glsl_hoist ? gles_glsl_hoist_extensions(text) : NULL;
         if (hoisted) {
             fprintf(stderr, "[gles] ES2 shader %u: late #extension moved to the top\n", ga[0]);
         }
-        g_autofree char *fetched = gles_es2_fetch_glsl(hoisted ? hoisted : src->str);
+        g_autofree char *fetched = gles_es2_fetch_glsl(hoisted ? hoisted : text);
 
         glsl = gles_es2_glsl(fetched);
 #if !defined(GLES_HOST_EAGL) && !defined(GLES_HOST_EGL_ES)
@@ -9989,19 +10109,9 @@ static int64_t gles_host_call_1(CPUState *cpu, uint32_t slot, uint32_t ctx,
          * (SpinningiPhoneApp's reflection map sampled as zero). Six faces
          * share that cap, so only a face's level 0 on a fresh cube (still at
          * GL's default of 1000) resets it; face-major mip uploads keep theirs.
+         * gles_level_cap does it, for the compressed uploads too.
          */
-#ifndef GLES_HOST_EGL_ES
-        {
-            GLenum object = gles_texture_object(target);
-            GLint cap = 0;
-
-            glGetTexParameteriv(object, GL_TEXTURE_MAX_LEVEL, &cap);
-            if ((GLint)level > cap ||
-                (level == 0 && (object == GL_TEXTURE_2D || cap == 1000))) {
-                glTexParameteri(object, GL_TEXTURE_MAX_LEVEL, (GLint)level);
-            }
-        }
-#endif
+        gles_level_cap(target, level);
         /*
          * What actually went INTO each texture, and whether it has the mip
          * chain its filter needs. A texture that samples black takes an entire
@@ -10161,6 +10271,7 @@ static int64_t gles_host_call_1(CPUState *cpu, uint32_t slot, uint32_t ctx,
                 glTexImage2D(target, lv, GL_RGBA, lw, lh, 0, GL_RGBA,
                              GL_UNSIGNED_BYTE, dst);
                 if (gles_texture_end(target, lv, (GLESPVRTCLevel){0})) return -1;
+                gles_level_cap(target, lv);
                 consumed += idx_bytes;
             }
             return 0;
@@ -10522,6 +10633,32 @@ static int64_t gles_host_call_1(CPUState *cpu, uint32_t slot, uint32_t ctx,
         }
         b->map_va = b->map_size = 0;
         return 1;
+    }
+
+    /*
+     * OES_mapbuffer's third call: where the open mapping is, which is the guest storage glMapBuffer returned (the
+     * range's start for a range map, as ES 3 answers), or NULL while unmapped. Graveyard Shift maps its vertex
+     * buffer and then asks for the pointer here instead of keeping glMapBuffer's result; answered nothing, it wrote
+     * through NULL in memcpy as a level opened (issue 27).
+     */
+    case GLES_SLOT_GET_BUFFER_POINTERV: { /* target, pname, params */
+        GLESBuffer *b;
+        uint32_t v;
+
+        if (a[0] != GL_ARRAY_BUFFER && a[0] != GL_ELEMENT_ARRAY_BUFFER) {
+            return gles_reject(GL_INVALID_ENUM);
+        }
+        if (a[1] != 0x88BD) { /* BUFFER_MAP_POINTER_OES */
+            return gles_reject(GL_INVALID_ENUM);
+        }
+        if (!(b = gles_buffer_bound(a[0]))) {
+            return gles_reject(GL_INVALID_OPERATION);
+        }
+        v = b->map_va;
+        if (a[2] && gles_guest_rw(cpu, a[2], &v, sizeof(v), 1) != 0) {
+            return -1;
+        }
+        return 0;
     }
 
     case GLES_SLOT_GET_BUFFER_PARAMETERIV: {    /* target, pname, params */

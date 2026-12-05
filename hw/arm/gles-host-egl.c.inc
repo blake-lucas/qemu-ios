@@ -33,6 +33,10 @@ typedef struct GLESEGLTexture {
     bool deleted, hidden;
     /* EXT_texture_filter_anisotropic's value where the host has no such state (gles_native_anisotropy_kept); 0: 1. */
     GLfloat max_anisotropy;
+    /* GL_TEXTURE_MAX_LEVEL and the min filter the guest set, where the host has no MAX_LEVEL
+     * (gles_native_max_level_kept); min_filter 0: the target's default. */
+    GLint min_filter, max_level;
+    bool max_level_set;
     GLESEGLLevel level[GLES_EGL_LEVELS];
     struct GLESEGLTexture *next;
 } GLESEGLTexture;
