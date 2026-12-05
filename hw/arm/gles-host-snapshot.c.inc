@@ -1191,6 +1191,35 @@ static void snap_put_texture(SnapW *tw, GLuint name, GLenum target)
     sw32(tw, 0);
 }
 
+/*
+ * LT_STATE_GL_LOG's check that snap_names found every texture: every name below 2^20 the host has, each one with
+ * storage that isn't among `saved` logged (statecheck fails on the line). Too slow to run on every save.
+ */
+static void snap_texture_sweep(GArray *saved)
+{
+    g_autoptr(GHashTable) in = g_hash_table_new(g_direct_hash, g_direct_equal);
+    unsigned missed = 0;
+
+    if (!getenv("LT_STATE_GL_LOG")) return;
+    for (guint i = 0; i < saved->len; i++) g_hash_table_add(in, GUINT_TO_POINTER(g_array_index(saved, GLuint, i)));
+    for (GLuint name = 1; name < 1u << 20; name++) {
+        GLint wd = 0, ht = 0;
+        GLenum target;
+        if (g_hash_table_contains(in, GUINT_TO_POINTER(name)) || !glIsTexture(name)) continue;
+        target = snap_texture_target(name);
+        if (target && target != GL_TEXTURE_CUBE_MAP) {
+            glGetTexLevelParameteriv(target, 0, GL_TEXTURE_WIDTH, &wd);
+            glGetTexLevelParameteriv(target, 0, GL_TEXTURE_HEIGHT, &ht);
+        }
+        if (wd > 0 || target == GL_TEXTURE_CUBE_MAP) {
+            missed++;
+            fprintf(stderr, "[gles] snapshot: texture %u (%dx%d) exists but was not saved\n", name, wd, ht);
+        }
+    }
+    snap_drain("texture sweep");
+    fprintf(stderr, "[gles] snapshot: sweep found %u textures with storage that weren't saved\n", missed);
+}
+
 /* The namespace's textures (snap_names); `h` is the current context. */
 static void snap_put_textures(SnapW *w, GLESHost *h)
 {
@@ -1209,6 +1238,7 @@ static void snap_put_textures(SnapW *w, GLESHost *h)
         count++;
         snap_put_texture(&tw, name, target);
     }
+    snap_texture_sweep(names);
     sw32(w, count);
     g_byte_array_append(w->b, body->data, body->len);
     g_byte_array_free(body, true);
