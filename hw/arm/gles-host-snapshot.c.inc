@@ -749,7 +749,8 @@ static void snap_put_textures(SnapW *w)
         sw32(&tw, target);
         for (unsigned k = 0; k < ARRAY_SIZE(p); k++) {
             GLint v = INT32_MIN; /* a parameter this context doesn't have stays as it is on load */
-            if (k < 4 || (k == 4 && snap_fixed())) glGetTexParameteriv(target, p[k], &v);
+            if (k < 4 || (k == 4 && snap_fixed()) || k == 5)
+                glGetTexParameteriv(target, p[k], &v);
             sw32(&tw, v);
         }
         snap_drain("texture parameters");
@@ -825,6 +826,9 @@ static void snap_get_textures(SnapR *r)
         glTexParameteri(target, GL_TEXTURE_WRAP_S, p[2]);
         glTexParameteri(target, GL_TEXTURE_WRAP_T, p[3]);
         if (p[4] != INT32_MIN && target == GL_TEXTURE_2D) glTexParameteri(target, GL_GENERATE_MIPMAP, p[4]);
+        /* The level cap (gles_level_cap; kept by the bridge on an ES 1 host); states from before it have none. */
+        if (p[5] != INT32_MIN)
+            glTexParameteri(target, GL_TEXTURE_MAX_LEVEL, p[5]);
         for (uint32_t lvl; (lvl = sr32(r)) && !r->bad;) {
             GLint wd = sr32(r), ht = sr32(r);
             GLenum internal = sr32(r), format = sr32(r), type = sr32(r);

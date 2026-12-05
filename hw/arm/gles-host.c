@@ -4131,6 +4131,24 @@ static GLenum gles_texture_object(uint32_t target)
 }
 
 /*
+ * Cap GL_TEXTURE_MAX_LEVEL at the highest level uploaded, so a texture keeps sampling what it was given whatever its
+ * min filter asks for (see the glTexImage2D case for why). Every upload that specifies a level calls it: plain,
+ * PVRTC and paletted alike. Fish Soccer's loader uploads its kick-burst sprite as one PVRTC level and never sets a
+ * filter, so it kept GL's default NEAREST_MIPMAP_LINEAR and, uncapped, drew as a white square (issue 34). Android's
+ * ES 1 context has no MAX_LEVEL; gles-host-rectangle.c.inc keeps it there and filters to match.
+ */
+static void gles_level_cap(uint32_t target, uint32_t level)
+{
+    GLenum object = gles_texture_object(target);
+    GLint cap = 0;
+
+    glGetTexParameteriv(object, GL_TEXTURE_MAX_LEVEL, &cap);
+    if ((GLint)level > cap || (level == 0 && (object == GL_TEXTURE_2D || cap == 1000))) {
+        glTexParameteri(object, GL_TEXTURE_MAX_LEVEL, (GLint)level);
+    }
+}
+
+/*
  * EXT_texture_filter_anisotropic on a desktop host without it. The front end lists the extension for every guest GPU,
  * and iOS 10's CoreAnimation sets 8 on its layer textures, but a host without it (Mesa 20.3's llvmpipe, Debian 11's)
  * refuses TEXTURE_MAX_ANISOTROPY with INVALID_ENUM, which reached the guest's glGetError: Zombie Crisis 3D took such
@@ -4278,9 +4296,7 @@ static void gles_debug_texture(GLenum target)
         glTexImage2D(faces == 6 ? GL_TEXTURE_CUBE_MAP_POSITIVE_X + f : target, 0, GL_RGBA,
                      1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, magenta);
     }
-#ifndef GLES_HOST_EGL_ES
     glTexParameteri(object, GL_TEXTURE_MAX_LEVEL, 0);
-#endif
     while (glGetError() != GL_NO_ERROR) {
         /* the guest's error is the refusal's, not this paint's */
     }
@@ -5966,13 +5982,11 @@ static int64_t gles_generate_mipmap(uint32_t target)
         return gles_reject(GL_INVALID_ENUM);
     }
     gles_texture_begin();
-    /* The level-0 upload capped MAX_LEVEL at 0 (below); desktop GL generates and samples no level past the cap,
+    /* The level-0 upload capped MAX_LEVEL at 0 (gles_level_cap); GL generates and samples no level past the cap,
      * so lift it to GL's default: the chain this makes is complete. */
-#ifndef GLES_HOST_EGL_ES
     GLESPVRTC *storage = target == GL_TEXTURE_2D ? gles_pvrtc_texture(false) : NULL;
     glTexParameteri(target, GL_TEXTURE_MAX_LEVEL,
                     storage && storage->immutable_levels ? storage->immutable_levels - 1 : 1000);
-#endif
     glGenerateMipmapEXT(target);
     GLenum error = glGetError();
     if (error) {
@@ -6060,7 +6074,11 @@ static int64_t gles_pvrtc_upload(CPUState *cpu, uint32_t target, uint32_t level,
         GLenum internal = (format == PVRTC_RGB_2BPP || format == PVRTC_RGB_4BPP) ? GL_RGB : GL_RGBA;
         glTexImage2D(target, level, internal, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, dst);
     }
-    return gles_texture_end(target, level, (GLESPVRTCLevel){ w, h, format });
+    if (gles_texture_end(target, level, (GLESPVRTCLevel){w, h, format}))
+        return -1;
+    if (!replace)
+        gles_level_cap(target, level);
+    return 0;
 }
 
 /* IOSurface-backed textures are aliases of guest memory. Upload on bind;
@@ -9916,19 +9934,9 @@ static int64_t gles_host_call_1(CPUState *cpu, uint32_t slot, uint32_t ctx,
          * (SpinningiPhoneApp's reflection map sampled as zero). Six faces
          * share that cap, so only a face's level 0 on a fresh cube (still at
          * GL's default of 1000) resets it; face-major mip uploads keep theirs.
+         * gles_level_cap does it, for the compressed uploads too.
          */
-#ifndef GLES_HOST_EGL_ES
-        {
-            GLenum object = gles_texture_object(target);
-            GLint cap = 0;
-
-            glGetTexParameteriv(object, GL_TEXTURE_MAX_LEVEL, &cap);
-            if ((GLint)level > cap ||
-                (level == 0 && (object == GL_TEXTURE_2D || cap == 1000))) {
-                glTexParameteri(object, GL_TEXTURE_MAX_LEVEL, (GLint)level);
-            }
-        }
-#endif
+        gles_level_cap(target, level);
         /*
          * What actually went INTO each texture, and whether it has the mip
          * chain its filter needs. A texture that samples black takes an entire
@@ -10088,6 +10096,7 @@ static int64_t gles_host_call_1(CPUState *cpu, uint32_t slot, uint32_t ctx,
                 glTexImage2D(target, lv, GL_RGBA, lw, lh, 0, GL_RGBA,
                              GL_UNSIGNED_BYTE, dst);
                 if (gles_texture_end(target, lv, (GLESPVRTCLevel){0})) return -1;
+                gles_level_cap(target, lv);
                 consumed += idx_bytes;
             }
             return 0;
@@ -10457,14 +10466,14 @@ static int64_t gles_host_call_1(CPUState *cpu, uint32_t slot, uint32_t ctx,
      * buffer and then asks for the pointer here instead of keeping glMapBuffer's result; answered nothing, it wrote
      * through NULL in memcpy as a level opened (issue 27).
      */
-    case GLES_SLOT_GET_BUFFER_POINTERV: {       /* target, pname, params */
+    case GLES_SLOT_GET_BUFFER_POINTERV: { /* target, pname, params */
         GLESBuffer *b;
         uint32_t v;
 
         if (a[0] != GL_ARRAY_BUFFER && a[0] != GL_ELEMENT_ARRAY_BUFFER) {
             return gles_reject(GL_INVALID_ENUM);
         }
-        if (a[1] != 0x88BD) {                   /* BUFFER_MAP_POINTER_OES */
+        if (a[1] != 0x88BD) { /* BUFFER_MAP_POINTER_OES */
             return gles_reject(GL_INVALID_ENUM);
         }
         if (!(b = gles_buffer_bound(a[0]))) {
