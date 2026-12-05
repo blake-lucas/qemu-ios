@@ -1099,6 +1099,9 @@ static bool gles_index_range;
 /* LT_GLES_GLSL_HOIST=off leaves late #extension directives where the app put them (gles_glsl_hoist_extensions), for
  * same-binary A/B runs. */
 static bool gles_glsl_hoist;
+/* LT_GLES_GLSL_TRIM=off leaves stray tokens after #else and #endif (gles_glsl_trim_directives), for same-binary A/B
+ * runs. */
+static bool gles_glsl_trim;
 /* Focused wall timings, independent of per-draw and live capture timers. */
 static bool gles_context_prof;
 static bool gles_present_prof;
@@ -1144,6 +1147,8 @@ static void gles_read_switches(void)
     gles_index_range = !v || (strcmp(v, "off") && strcmp(v, "0"));
     v = getenv("LT_GLES_GLSL_HOIST");
     gles_glsl_hoist = !v || (strcmp(v, "off") && strcmp(v, "0"));
+    v = getenv("LT_GLES_GLSL_TRIM");
+    gles_glsl_trim = !v || (strcmp(v, "off") && strcmp(v, "0"));
     v = getenv("LT_GLES_CONTEXT_PROF");
     gles_context_prof = v && strcmp(v, "off") && strcmp(v, "0");
     v = getenv("LT_GLES_PRESENT_PROF");
@@ -7902,6 +7907,84 @@ static char *gles_glsl_hoist_extensions(const char *src)
     return g_string_free(out, false);
 }
 
+/*
+ * Stray tokens after #else and #endif, blanked. GLSL ES 1.00 allows only a comment after either. Mesa, NVIDIA and
+ * Adreno refuse the compile; C preprocessors only warn, and Apple's compiler must have taken it, since Backstab
+ * shipped its Glitch engine's textured fragment shader with `#endif]`. With that shader
+ * failed, every glyph quad of the game's text and minimap drew a pink outline (GitHub issue 40). Each stray character
+ * becomes a space, so compile errors keep their lines and columns; comments stay. NULL when nothing changes.
+ */
+static char *gles_glsl_trim_directives(const char *src)
+{
+    char *out = NULL;
+    bool comment = false;
+
+    for (const char *p = src; *p;) {
+        const char *eol = strchr(p, '\n');
+        const char *end = eol ? eol : p + strlen(p);
+        const char *t = p;
+
+        for (;;) {                              /* blanks and whole comments before a '#' */
+            if (comment) {
+                while (t + 1 < end && !(t[0] == '*' && t[1] == '/')) {
+                    t++;
+                }
+                if (t + 1 >= end) {
+                    t = end;
+                    break;
+                }
+                comment = false;
+                t += 2;
+            }
+            while (t < end && g_ascii_isspace(*t)) {
+                t++;
+            }
+            if (t + 1 < end && t[0] == '/' && t[1] == '*') {
+                comment = true;
+                t += 2;
+                continue;
+            }
+            break;
+        }
+        if (t < end && *t == '#') {
+            const char *d = t + 1, *w;
+
+            while (d < end && (*d == ' ' || *d == '\t')) {
+                d++;
+            }
+            w = d;
+            while (w < end && (g_ascii_isalnum(*w) || *w == '_')) {
+                w++;
+            }
+            if ((w - d == 4 && !strncmp(d, "else", 4)) || (w - d == 5 && !strncmp(d, "endif", 5))) {
+                for (t = w; t < end; t++) {
+                    if (comment) {
+                        if (t + 1 < end && t[0] == '*' && t[1] == '/') {
+                            comment = false;
+                            t++;
+                        }
+                    } else if (t + 1 < end && t[0] == '/' && t[1] == '/') {
+                        break;
+                    } else if (t + 1 < end && t[0] == '/' && t[1] == '*') {
+                        comment = true;
+                        t++;
+                    } else if (!g_ascii_isspace(*t)) {
+                        if (!out) {
+                            out = g_strdup(src);
+                        }
+                        out[t - src] = ' ';
+                    }
+                }
+                p = eol ? eol + 1 : end;
+                continue;
+            }
+        }
+        gles_glsl_scan(t, end, &comment);
+        p = eol ? eol + 1 : end;
+    }
+    return out;
+}
+
 /* ES GLSL 1.00 -> desktop GLSL 1.20: drop #version and precision statements,
  * and define the precision qualifiers away.
  *
@@ -8883,8 +8966,8 @@ static GHashTable **gles_uloc_table(void)
 }
 
 /* The guest's own text of each shader, for glGetShaderSource and SHADER_SOURCE_LENGTH: the host holds the text after
- * gles_glsl_hoist_extensions and, on the desktop, the GLSL 1.20 translation. Not in snapshots, so a restored shader
- * answers with the host's text. */
+ * gles_glsl_trim_directives, gles_glsl_hoist_extensions and, on the desktop, the GLSL 1.20 translation. Not in
+ * snapshots, so a restored shader answers with the host's text. */
 static GHashTable **gles_glsl_source_table(void)
 {
     return gh.group ? &gh.group->glsl_source : &gh.glsl_source;
@@ -9125,11 +9208,16 @@ static bool gles_es2_call(CPUState *cpu, uint32_t slot, uint32_t argc,
             }
             g_hash_table_insert(*sources, GUINT_TO_POINTER(ga[0]), g_strdup(src->str));
         }
-        g_autofree char *hoisted = gles_glsl_hoist ? gles_glsl_hoist_extensions(src->str) : NULL;
+        g_autofree char *trimmed = gles_glsl_trim ? gles_glsl_trim_directives(src->str) : NULL;
+        if (trimmed) {
+            fprintf(stderr, "[gles] ES2 shader %u: stray tokens after #else/#endif dropped\n", ga[0]);
+        }
+        const char *text = trimmed ? trimmed : src->str;
+        g_autofree char *hoisted = gles_glsl_hoist ? gles_glsl_hoist_extensions(text) : NULL;
         if (hoisted) {
             fprintf(stderr, "[gles] ES2 shader %u: late #extension moved to the top\n", ga[0]);
         }
-        g_autofree char *fetched = gles_es2_fetch_glsl(hoisted ? hoisted : src->str);
+        g_autofree char *fetched = gles_es2_fetch_glsl(hoisted ? hoisted : text);
 
         glsl = gles_es2_glsl(fetched);
 #if !defined(GLES_HOST_EAGL) && !defined(GLES_HOST_EGL_ES)
