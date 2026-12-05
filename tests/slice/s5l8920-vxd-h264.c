@@ -20,6 +20,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 static inline int clz32(uint32_t v) { return v ? __builtin_clz(v) : 32; }
 static inline int32_t sextract32(uint32_t v, int start, int length)
@@ -232,6 +233,8 @@ static void flood(void)
 
 int main(void)
 {
+    /* The pictures are compared in the stream's output order; the default hands each back as it is decoded. */
+    setenv("LT_VXD_PICTURE_ORDER", "output", 1);
     size_t a_len, c_len;
     const uint8_t *a_sps = params_of(stream_a, &a_len), *c_sps = params_of(stream_c, &c_len);   /* 64x48, 192x96 */
     for (int bad = 0; bad < 2; bad++) {
