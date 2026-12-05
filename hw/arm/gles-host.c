@@ -1460,6 +1460,39 @@ static void gles_guest_gen_low(GLuint *ids, uint32_t n, GLESGenKind kind)
     }
 }
 
+/*
+ * A new framebuffer gets the lowest name free in its context, as on the device, whatever the driver numbered it. iOS
+ * hands a deleted framebuffer's name to the next one generated; Mesa numbers past the highest name in use. Fishing
+ * Kings (GitHub issue 35, iPhone 4) deletes its screen framebuffer 1 and generates the new one when its view is laid
+ * out again, while its fisher-pick screen kept the 1 it read at launch: given 3 here, that screen bound the deleted 1,
+ * which binding created empty (FRAMEBUFFER_INCOMPLETE_MISSING_ATTACHMENT), and drew a flat teal screen. A name stands
+ * in use while the driver holds it (bound at least once) or it means the drawable or has recorded attachments (the
+ * host binds gh.fbo for it instead); each name handed out is bound once here, which creates it, so neither the driver
+ * nor this count hands it out again before the guest binds it.
+ */
+static void gles_guest_gen_framebuffers(GLuint *ids, uint32_t n) {
+    GLint bound = 0;
+    GLuint next = 1;
+
+    glGetIntegerv(GL_FRAMEBUFFER_BINDING_EXT, &bound);
+    glDeleteFramebuffersEXT(n, ids);
+    for (uint32_t i = 0; i < n; i++) {
+        while (next < GLES_PRIVATE_NAME &&
+               (glIsFramebufferEXT(next) || g_hash_table_contains(gh.fbo_drawable, GUINT_TO_POINTER(next)) ||
+                (gh.fb_attach && g_hash_table_contains(gh.fb_attach, GUINT_TO_POINTER(next))))) {
+            next++;
+        }
+        if (next >= GLES_PRIVATE_NAME) {
+            gles_refuse("gen:framebuffer-names");
+            ids[i] = 0;
+            continue;
+        }
+        ids[i] = next++;
+        glBindFramebufferEXT(GL_FRAMEBUFFER_EXT, ids[i]);
+    }
+    glBindFramebufferEXT(GL_FRAMEBUFFER_EXT, bound);
+}
+
 /* A framebuffer's attachments as the guest made them: color 0, depth, stencil; each its type (GL_TEXTURE or
  * GL_RENDERBUFFER, 0 for none), object, mip level and texture target. */
 typedef struct {
@@ -1991,6 +2024,79 @@ static bool gles_client_array_enabled(uint32_t cap, bool *enabled)
     case GL_MATRIX_INDEX_ARRAY_OES: *enabled = gh.matrix_index.enabled; return true;
     default:                        return false;
     }
+}
+
+/*
+ * What the guest sees glGet say about an ES 1.1 client array's layout, and the client-active unit: its own state, for
+ * the same reason as gles_client_array_enabled. The host holds the layout of the last draw's copy, which may be
+ * another mesh's (pointers reach the host only at a draw) or the widened float copy of a GL_FIXED or GL_BYTE array
+ * (type GL_FLOAT, stride 0). Irrlicht's forceCommitToVRAM, which Fishing Kings (GitHub issue 35) runs for each texture
+ * it loads, saves the vertex and texture-coordinate pointers with glGetPointerv and their layouts with glGet, draws one
+ * point from the stack, and restores them with glVertexPointer/glTexCoordPointer; a host answer would restore the
+ * guest's pointer under another layout. An array the guest never pointed answers GL's initial size 4, GL_FLOAT,
+ * stride 0. false: not one of these.
+ */
+static bool gles_client_array_get(uint32_t pname, GLint *out) {
+    const GLESArray *a;
+    enum { SIZE, TYPE, STRIDE } what;
+
+    switch (pname) {
+    case GL_CLIENT_ACTIVE_TEXTURE:
+        *out = GL_TEXTURE0 + gh.client_active_unit;
+        return true;
+    case GL_VERTEX_ARRAY_SIZE:
+        a = &gh.vertex;
+        what = SIZE;
+        break;
+    case GL_VERTEX_ARRAY_TYPE:
+        a = &gh.vertex;
+        what = TYPE;
+        break;
+    case GL_VERTEX_ARRAY_STRIDE:
+        a = &gh.vertex;
+        what = STRIDE;
+        break;
+    case GL_COLOR_ARRAY_SIZE:
+        a = &gh.color;
+        what = SIZE;
+        break;
+    case GL_COLOR_ARRAY_TYPE:
+        a = &gh.color;
+        what = TYPE;
+        break;
+    case GL_COLOR_ARRAY_STRIDE:
+        a = &gh.color;
+        what = STRIDE;
+        break;
+    case GL_NORMAL_ARRAY_TYPE:
+        a = &gh.normal;
+        what = TYPE;
+        break;
+    case GL_NORMAL_ARRAY_STRIDE:
+        a = &gh.normal;
+        what = STRIDE;
+        break;
+    case GL_TEXTURE_COORD_ARRAY_SIZE:
+        a = &gh.texcoord[gh.client_active_unit];
+        what = SIZE;
+        break;
+    case GL_TEXTURE_COORD_ARRAY_TYPE:
+        a = &gh.texcoord[gh.client_active_unit];
+        what = TYPE;
+        break;
+    case GL_TEXTURE_COORD_ARRAY_STRIDE:
+        a = &gh.texcoord[gh.client_active_unit];
+        what = STRIDE;
+        break;
+    default:
+        return false;
+    }
+    /* Set together by gles_set_pointer; the normal array's size is preset to 3, so its type says whether it was set. */
+    *out = what == STRIDE ? (GLint)a->stride
+           : !a->type     ? (what == SIZE ? 4 : GL_FLOAT)
+           : what == SIZE ? (GLint)a->size
+                          : (GLint)a->type;
+    return true;
 }
 
 static void gles_client_active(unsigned unit)
@@ -10900,6 +11006,9 @@ static int64_t gles_host_call_1(CPUState *cpu, uint32_t slot, uint32_t ctx,
             }
             /* fall through */
         default:
+            if (gh.api_version != 2 && gles_client_array_get(pname, v.i)) {
+                break;
+            }
         forward:
             emulated = false;
             if (boolean) {
@@ -11731,7 +11840,11 @@ static int64_t gles_host_call_1(CPUState *cpu, uint32_t slot, uint32_t ctx,
         } else {
             glGenFramebuffersEXT(n, ids);
         }
-        gles_guest_gen_low(ids, n, slot == GLES_SLOT_GEN_RENDERBUFFERS ? GLES_GEN_RENDERBUFFER : GLES_GEN_FRAMEBUFFER);
+        if (slot == GLES_SLOT_GEN_RENDERBUFFERS) {
+            gles_guest_gen_low(ids, n, GLES_GEN_RENDERBUFFER);
+        } else {
+            gles_guest_gen_framebuffers(ids, n);
+        }
         if (a[1] && n && gles_guest_rw(cpu, a[1], (uint8_t *)ids, n * sizeof(GLuint), 1) != 0) {
             gles_refuse("gen-write:%u", slot);
         }
@@ -11917,12 +12030,10 @@ static int64_t gles_host_call_1(CPUState *cpu, uint32_t slot, uint32_t ctx,
         } else {
             for (i = 0; i < n; i++) {
                 if (gh.fb_attach) g_hash_table_remove(gh.fb_attach, GUINT_TO_POINTER(ids[i]));
-                /* Never let the guest delete gh.fbo out from under the
-                 * present path by deleting the name that stands for it. */
-                if (g_hash_table_remove(gh.fbo_drawable,
-                                        GUINT_TO_POINTER(ids[i]))) {
-                    ids[i] = 0;
-                }
+                /* The name stops standing for the drawable. gh.fbo is in the private range and never this name, so
+                 * the host object deleted below is the guest's own (made when it bound the name), and the name is
+                 * free again for gles_guest_gen_framebuffers (issue 35: kept, it made the next one 3, not 1). */
+                g_hash_table_remove(gh.fbo_drawable, GUINT_TO_POINTER(ids[i]));
                 /* GL: deleting the bound framebuffer binds 0. Left pointing at the
                  * dead name, the next bind's surface sync asked the default
                  * framebuffer for COLOR_ATTACHMENT0 (INVALID_ENUM; 2.x CA's

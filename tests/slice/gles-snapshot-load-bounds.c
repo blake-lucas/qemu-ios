@@ -10,8 +10,9 @@
  * SLICE hw/arm/gles-host-snapshot.c.inc range typedef struct { GByteArray | /* ---- per-context GL state
  * SLICE include/hw/arm/guest-services/gles.h define GLES_SURFACE_
  * SLICE:surface hw/arm/gles-host.c range uint32_t base, stride, width, height, format, uv, uvstride; | #define GLES_SURFACE_SNAP_BYTES
+ * SLICE hw/arm/gles-host.c define GLES_MAX_NAMES|GLES_MAX_STRING
  * SLICE hw/arm/gles-host.c fn gles_surface_bpp gles_glsl_table gles_uloc_table gles_glsl_source_table gles_uloc_map
- * SLICE hw/arm/gles-host-snapshot.c.inc fn snap_surface_ok snap_get_glsl
+ * SLICE hw/arm/gles-host-snapshot.c.inc fn snap_surface_ok snap_get_glsl_source snap_get_glsl
  * PKG glib-2.0
  */
 #include <assert.h>
@@ -65,7 +66,7 @@ static bool surface_ok(uint32_t format, uint32_t w, uint32_t h, uint32_t stride,
 static void truncated(const uint32_t *words, size_t n)
 {
     SnapR r = { (const uint8_t *)words, n * 4, 0, false };
-    snap_get_glsl(&r);
+    snap_get_glsl(&r, 8);  /* the truncations come before version 9's guest sources */
     assert(r.bad);
 }
 #define TRUNCATED(...) truncated((const uint32_t[]){ __VA_ARGS__ }, sizeof((uint32_t[]){ __VA_ARGS__ }) / 4)
