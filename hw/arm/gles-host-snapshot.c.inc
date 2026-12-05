@@ -1280,7 +1280,7 @@ static void snap_get_glsl(SnapR *r)
             if (loc >= 0) glBindAttribLocation(pr, loc, name);
         }
 #ifdef GLES_HOST_EGL_ES
-        if (linked) { glLinkProgram(pr); gles_fetch_link(pr); }
+        if (linked) { gles_bind_layout_locations(pr); glLinkProgram(pr); gles_fetch_link(pr); }
 #else
         if (linked) { gles_link_program(pr); gles_fetch_link(pr); }
 #endif

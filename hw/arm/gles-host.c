@@ -7773,13 +7773,10 @@ static char *gles_es2_string(CPUState *cpu, uint32_t ptr, int32_t len)
 
 #include "gles-framebuffer-fetch.h"
 static GLuint gles_glsl_host(uint32_t guest);
-#if !defined(GLES_HOST_EAGL) && !defined(GLES_HOST_ANGLE)
-#include "gles-clip-distance.h"
-
-/* Bind attribute locations preserved by gles_es2_glsl() from GLSL ES
+/* Bind attribute locations preserved by gles_glsl_layout_locations() from GLSL ES
  * EXT_separate_shader_objects layout(location = N) qualifiers, which desktop
- * GLSL 1.20 rejects. Per the extension spec, layout(location) overrides any
- * prior glBindAttribLocation(). */
+ * GLSL 1.20, ANGLE and Mesa's ES compiler reject. Per the extension spec,
+ * layout(location) overrides any prior glBindAttribLocation(). Every host. */
 static void gles_bind_layout_locations(GLuint program)
 {
     GLuint shaders[16];
@@ -7791,8 +7788,14 @@ static void gles_bind_layout_locations(GLuint program)
         if (type != GL_VERTEX_SHADER) {
             continue;
         }
-        g_autofree char *source = gles_clip_source(shaders[i]);
-        if (!source || !strstr(source, "/*qemu_loc=")) {
+        GLint length = 0;
+        glGetShaderiv(shaders[i], GL_SHADER_SOURCE_LENGTH, &length);
+        if (length <= 0 || length > GLES_MAX_STRING * 2) {
+            continue;
+        }
+        g_autofree char *source = g_malloc0(length + 1);
+        glGetShaderSource(shaders[i], length, NULL, source);
+        if (!strstr(source, "/*qemu_loc=")) {
             continue;
         }
         GRegex *re = g_regex_new(
@@ -7822,6 +7825,9 @@ static void gles_bind_layout_locations(GLuint program)
         g_regex_unref(re);
     }
 }
+
+#if !defined(GLES_HOST_EAGL) && !defined(GLES_HOST_ANGLE)
+#include "gles-clip-distance.h"
 
 /* Capture only a private built-in position output, without adding guest
  * attributes/uniforms. An unsupported capture link falls back to normal link. */
@@ -8059,6 +8065,33 @@ static char *gles_glsl_trim_directives(const char *src)
     return out;
 }
 
+/*
+ * EXT_separate_shader_objects allows layout(location = N) on vertex attributes in GLSL ES 1.00 (iOS 10's system
+ * shaders use it: the Siri waveform). Desktop GLSL 1.20 rejects it, and so do ANGLE and Mesa's ES compiler though
+ * they list the extension (native Adreno takes it). Each location is kept in a comment, which
+ * gles_bind_layout_locations() binds before the link, and the #extension line is blanked (line numbers kept).
+ * ES 3 shaders, where layout is the language's own, are left alone.
+ */
+static void gles_glsl_layout_locations(GString *out)
+{
+    if (!strstr(out->str, "layout") || strstr(out->str, "#version 3")) {
+        return;
+    }
+    GRegex *ext = g_regex_new("(?m)^[ \\t]*#[ \\t]*extension[ \\t]+GL_EXT_separate_shader_objects\\b[^\\n]*",
+                              0, 0, NULL);
+    g_autofree char *stripped = g_regex_replace_literal(ext, out->str, out->len, 0, "", 0, NULL);
+    g_regex_unref(ext);
+    GRegex *layout_loc = g_regex_new(
+        "\\blayout[ \\t]*\\([ \\t]*location[ \\t]*=[ \\t]*([0-9]+)[ \\t]*\\)[ \\t]*",
+        0, 0, NULL);
+    g_autofree char *rewritten = stripped ? g_regex_replace(
+        layout_loc, stripped, -1, 0, "/*qemu_loc=\\1*/ ", 0, NULL) : NULL;
+    g_regex_unref(layout_loc);
+    if (rewritten) {
+        g_string_assign(out, rewritten);
+    }
+}
+
 /* ES GLSL 1.00 -> desktop GLSL 1.20: drop #version and precision statements,
  * and define the precision qualifiers away.
  *
@@ -8070,7 +8103,10 @@ static char *gles_glsl_trim_directives(const char *src)
 static char *gles_es2_glsl(const char *src)
 {
 #ifdef GLES_HOST_EGL_ES
-    return g_strdup(src);
+    GString *es = g_string_new(src);     /* the driver's own GLSL ES, but for the attribute locations */
+
+    gles_glsl_layout_locations(es);
+    return g_string_free(es, false);
 #else
     /* The extension permits redeclaring the built-in for precision. Some
      * shader generators emit that declaration even without any clip output.
@@ -8133,21 +8169,7 @@ static char *gles_es2_glsl(const char *src)
         p += n;
     }
     g_string_free(es, true);
-    if (strstr(out->str, "layout")) {
-        /* EXT_separate_shader_objects allows layout(location = N) on vertex
-         * attributes in ES 2.0, which desktop GLSL 1.20 rejects. Preserve the
-         * location in a comment so gles_bind_layout_locations() binds it
-         * before linking. */
-        GRegex *layout_loc = g_regex_new(
-            "\\blayout[ \\t]*\\([ \\t]*location[ \\t]*=[ \\t]*([0-9]+)[ \\t]*\\)[ \\t]*",
-            0, 0, NULL);
-        g_autofree char *rewritten = g_regex_replace(
-            layout_loc, out->str, out->len, 0, "/*qemu_loc=\\1*/ ", 0, NULL);
-        g_regex_unref(layout_loc);
-        if (rewritten) {
-            g_string_assign(out, rewritten);
-        }
-    }
+    gles_glsl_layout_locations(out);
     if (!strstr(src, "gl_ClipDistance") && strstr(src, "GL_APPLE_clip_distance")) {
         g_string_replace(out, "GL_APPLE_clip_distance", "QEMU_APPLE_clip_distance", 0);
         g_string_insert(out, strlen("#version 120\n"), "#define QEMU_APPLE_clip_distance 1\n");
@@ -9388,6 +9410,7 @@ static bool gles_es2_call(CPUState *cpu, uint32_t slot, uint32_t argc,
 #if !defined(GLES_HOST_EAGL) && !defined(GLES_HOST_ANGLE)
         gles_link_program(a[0]);
 #else
+        gles_bind_layout_locations(a[0]);
         glLinkProgram(a[0]);
 #endif
         glGetProgramiv(a[0], GL_LINK_STATUS, &ok);
