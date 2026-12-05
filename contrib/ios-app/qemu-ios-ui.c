@@ -1924,9 +1924,10 @@ int qemu_ios_portable_board(const char *machine, QemuIosPortableBoard *out)
         out->capabilities |= QEMU_IOS_CAP_GYRO;
     if (d->has_usb_host)
         out->capabilities |= QEMU_IOS_CAP_USB_KEYBOARD;
-    /* boards that model the headphone jack's detect (n81 and n42 codecs, n90/k48 Mikey): machine option headphones=on */
+    /* boards that model the headphone jack's detect (n81 and n42 codecs, n90/k48 Mikey), and the n45, whose
+     * codec drives only the jack: machine option headphones=on */
     if (!strcmp(d->board, "n81ap") || !strcmp(d->board, "n90ap") || !strcmp(d->board, "k48ap") ||
-        !strcmp(d->board, "n42ap"))
+        !strcmp(d->board, "n42ap") || !strcmp(d->board, "n45ap"))
         out->capabilities |= QEMU_IOS_CAP_HEADPHONES;
     return QEMU_IOS_OK;
 }

@@ -49,6 +49,7 @@
 #include "hw/arm/ipod_touch_mbx.h"
 #include "hw/arm/ipod_touch_i2s.h"
 #include "hw/arm/ipod_touch_piezo.h"
+#include "hw/arm/ipod_touch_wm8758.h"
 #include "target/arm/cpregs.h"
 #include "hw/arm/guest-services/general.h"
 #include "hw/arm/guest-services/gles.h"
@@ -89,6 +90,7 @@ static const S5L8900Board n45_board = {
     .codec_i2s = { N45_IIS1_BASE, 1, N45_I2S1_DMA_REQ_ID, 0xaa, .host_output = false },
     .i2s_ram_bases = { N45_IIS0_BASE, N45_IIS2_BASE },
     .piezo = true,
+    .hp_detect_gpio = N45_GPIO_HP_DETECT,
     .touch = "multitouch", .touch_atn_irq = 0x9b, .touch_cs_gpio = -1,
     .home_gpio = N45_GPIO_BUTTON_HOME, .home_irq = N45_GPIO_BUTTON_HOME_IRQ,
     .power_gpio = N45_GPIO_BUTTON_POWER, .power_irq = N45_GPIO_BUTTON_POWER_IRQ,
@@ -719,9 +721,10 @@ static void m68_modem_battery(void *opaque)
 
 /* One S5L8900 I2S controller (the 2G's model, the same AppleS5L8900XI2SController driver) at its DT wiring. */
 static void n45_i2s_port(IPodTouch1GMachineState *s, MemoryRegion *sysmem, PL080State **dmac,
-                         const S5L8900I2SPort *port, Clock *lrclk)
+                         const S5L8900I2SPort *port, Clock *lrclk, DeviceState *headphone_codec)
 {
     DeviceState *dev = qdev_new(TYPE_IPOD_TOUCH_I2S);
+    bool host_output = port->host_output;
 
     if (lrclk) {
         qdev_connect_clock_in(dev, "lrclk", lrclk);
@@ -732,7 +735,13 @@ static void n45_i2s_port(IPodTouch1GMachineState *s, MemoryRegion *sysmem, PL080
     IPOD_TOUCH_I2S(dev)->dma_req_id = port->dma_req;
     qdev_prop_set_uint32(dev, "ready-gpio-group", port->ready_irq / 32);
     qdev_prop_set_uint32(dev, "ready-gpio-bit", port->ready_irq % 32);
-    qdev_prop_set_bit(dev, "host-output", port->host_output);
+    if (headphone_codec) {
+        /* the host plays what the headphones would, at the codec's headphone level */
+        host_output = true;
+        IPOD_TOUCH_I2S(dev)->codec_gain = wm8758_headphone_gain;
+        IPOD_TOUCH_I2S(dev)->codec_gain_opaque = headphone_codec;
+    }
+    qdev_prop_set_bit(dev, "host-output", host_output);
     pl080_attach_paced_peripheral(dmac[port->dmac], port->dma_req);
     sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
     memory_region_add_subregion(sysmem, port->base, &IPOD_TOUCH_I2S(dev)->iomem);
@@ -1152,13 +1161,29 @@ static void n45_machine_init(MachineState *machine)
      */
     const S5L8900Board *bd = s->board;
     /*
-     * N45: no host voice. The WM8758's analog side (the headphone jack) is
-     * not modeled, and the guest's Beep PCM here replays the ring's tail every
-     * 0.37 s after a sound. The Mac hears the piezo (ipod_touch_piezo.c), what
-     * an N45 with nothing in the jack plays. The M68 has no piezo: its clicks
-     * and ringer are this PCM, so the host plays it.
+     * N45: the WM8758 drives only the headphone jack (the speakerless 1G's
+     * system sounds are its piezo, ipod_touch_piezo.c). With headphones in,
+     * the host plays this PCM at the codec's headphone level: music, video
+     * and the Beep half of each system sound (a square-wave tone like the
+     * piezo's); with nothing in the jack, only the piezo. LT_HEADPHONES=1/0
+     * overrides the machine option, for A/B runs. The M68 has no piezo: its
+     * clicks and ringer are this PCM, so the host plays it.
      */
-    n45_i2s_port(s, sysmem, dmac, &bd->codec_i2s, qdev_get_clock_out(DEVICE(codec), "lrclk"));
+    const char *hp_env = getenv("LT_HEADPHONES");
+    bool headphones = bd->hp_detect_gpio && (hp_env ? strcmp(hp_env, "0") != 0 : s->headphones);
+
+    if (headphones) {
+        /*
+         * The jack's detect reads high, an input kept through a reboot. With it low,
+         * mediaserverd mutes the headphone outputs (wm8758_headphone_gain), so even
+         * music would play silent. Set before the guest runs, so no interrupt (the
+         * DT's <0x4d 7>) is needed: the driver reads the level as it starts.
+         */
+        gpio_set_on(s->gpio->gpio_state, bd->hp_detect_gpio);
+        ipod_touch_gpio_input_changed(s->gpio, bd->hp_detect_gpio);
+    }
+    n45_i2s_port(s, sysmem, dmac, &bd->codec_i2s, qdev_get_clock_out(DEVICE(codec), "lrclk"),
+                 headphones ? DEVICE(codec) : NULL);
     /*
      * The M68's baseband voice port, which carries what the speaker plays. With the window plain RAM,
      * AppleBasebandOutput's DMA start failed (device not ready), mediaserverd's StartIO with it, and the
@@ -1166,7 +1191,7 @@ static void n45_machine_init(MachineState *machine)
      * port); the modem drives none here, so the port stays at 44.1 kHz.
      */
     if (bd->bb_i2s.base) {
-        n45_i2s_port(s, sysmem, dmac, &bd->bb_i2s, NULL);
+        n45_i2s_port(s, sysmem, dmac, &bd->bb_i2s, NULL, NULL);
     }
 
     /*
@@ -1243,6 +1268,22 @@ static void n45_set_usb_wrangler_quirk(Object *obj, Visitor *v, const char *name
                                        void *opaque, Error **errp)
 {
     visit_type_bool(v, name, &IPOD_TOUCH_1G_MACHINE(obj)->usb_wrangler_quirk, errp);
+}
+
+static bool n45_get_headphones(Object *obj, Error **errp)
+{
+    return IPOD_TOUCH_1G_MACHINE(obj)->headphones;
+}
+
+static void n45_set_headphones(Object *obj, bool value, Error **errp)
+{
+    IPodTouch1GMachineState *s = IPOD_TOUCH_1G_MACHINE(obj);
+
+    if (s->cpu) {
+        error_setg(errp, "headphones must be set before the machine starts");
+        return;
+    }
+    s->headphones = value;
 }
 
 static bool n45_get_usb_attached(Object *obj, Error **errp)
@@ -1411,6 +1452,11 @@ static void n45_machine_class_init(ObjectClass *klass, const void *data)
                               n45_set_tvout_workaround, NULL, NULL);
     object_class_property_set_description(klass, "tvout-workaround",
         "physical address of a kernel word to pin at zero for the TV-out driver (0 = off)");
+
+    object_class_property_add_bool(klass, "headphones", n45_get_headphones, n45_set_headphones);
+    object_class_property_set_description(klass, "headphones",
+        "Headphones in the jack: the host plays the codec's output at its headphone level, beside the piezo "
+        "(default off; the iPod touch 1G, whose codec drives only the jack; the iPhone ignores it)");
 
     object_class_property_add_bool(klass, "wifi", n45_get_wifi, n45_set_wifi);
     object_class_property_set_description(klass, "wifi",
