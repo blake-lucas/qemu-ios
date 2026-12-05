@@ -10,7 +10,7 @@
  * SLICE hw/arm/gles-host-snapshot.c.inc range typedef struct { GByteArray | /* ---- per-context GL state
  * SLICE include/hw/arm/guest-services/gles.h define GLES_SURFACE_
  * SLICE:surface hw/arm/gles-host.c range uint32_t base, stride, width, height, format, uv, uvstride; | #define GLES_SURFACE_SNAP_BYTES
- * SLICE hw/arm/gles-host.c fn gles_surface_bpp gles_glsl_table gles_uloc_table gles_uloc_map
+ * SLICE hw/arm/gles-host.c fn gles_surface_bpp gles_glsl_table gles_uloc_table gles_glsl_source_table gles_uloc_map
  * SLICE hw/arm/gles-host-snapshot.c.inc fn snap_surface_ok snap_get_glsl
  * PKG glib-2.0
  */
@@ -28,8 +28,8 @@ typedef uint64_t ram_addr_t;
 #define GL_TEXTURE_2D 0x0DE1
 #define GL_TEXTURE_RECTANGLE_ARB 0x84F5
 
-typedef struct { GHashTable *glsl, *uloc; uint32_t glsl_next; } GLESGroup;
-static struct { GLESGroup *group; GHashTable *glsl, *uloc; uint32_t glsl_next; } gh;
+typedef struct { GHashTable *glsl, *uloc, *glsl_source; uint32_t glsl_next; } GLESGroup;
+static struct { GLESGroup *group; GHashTable *glsl, *uloc, *glsl_source; uint32_t glsl_next; } gh;
 
 /* GL, as far as the load calls it: every string it is handed must be one. */
 static GLuint names;
