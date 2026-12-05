@@ -6,12 +6,20 @@
  *
  *   - share groups and contexts keep their handles (the guest holds them);
  *   - per namespace (a share group, or a context with none): emulated buffer
- *     objects, textures with their pixels, renderbuffers (storage only: their
- *     contents come back cleared), framebuffer attachments, shaders and
- *     programs with attribute bindings and uniform values;
+ *     objects, textures with their pixels (cube maps by face), renderbuffers
+ *     (storage only: their contents come back cleared), shaders and programs
+ *     with attribute bindings and uniform values;
  *   - per context: the GLESHost fields that are guest state (client and
- *     attribute arrays, bindings, pixel store, drawable size, ...) and the host
- *     GL context's own state, fixed function included (see GLESCtxGL).
+ *     attribute arrays, bindings, pixel store, drawable size, the bridge's own
+ *     tables, ...), its framebuffers (a container object: a desktop host shares
+ *     none between contexts), its texture 0, and the host GL context's own
+ *     state, fixed function included (see GLESCtxGL).
+ *
+ * Which objects exist is taken from what the bridge records for the guest
+ * (snap_names), not only from probing the host's names: the guest's names
+ * need not be dense. What the bridge keeps beside the host objects (its
+ * tables) is guest state too and travels with them; a field added to GLESHost
+ * or GLESGroup is either saved here or rebuilt on load (snap_rebuild_host).
  *
  * Texture, buffer, framebuffer and renderbuffer names are bound back
  * directly, which legacy GL allows; shader and program names are the guest ids
@@ -23,7 +31,7 @@
  */
 
 #define SNAP_MAGIC   0x534c4731u     /* "1GLS" */
-#define SNAP_VERSION 8                /* 8: the iPhone 5's GL state (buffer usage and maps, drawable renderbuffers, shader clip planes, queries, texture storage levels); 7: vertex array objects; 6: OES_matrix_palette; 5: surfaces' page lists; 4: the guest's GLES API; 3 to 5 load without it */
+#define SNAP_VERSION 9                /* 9: objects by the bridge's records (sparse names), framebuffers and texture 0 per context, cube maps, the bridge's own tables; 8: the iPhone 5's GL state (buffer usage and maps, drawable renderbuffers, shader clip planes, queries, texture storage levels); 7: vertex array objects; 6: OES_matrix_palette; 5: surfaces' page lists; 4: the guest's GLES API; 3 to 5 load without it */
 #define SNAP_SCAN_GAP 256            /* names probed past the last live one */
 
 static uint32_t gles_group_handle(GLESGroup *group);
@@ -64,6 +72,18 @@ static void swbytes(SnapW *w, const void *p, uint32_t n)
 {
     sw32(w, n);
     if (n) g_byte_array_append(w->b, p, n);
+}
+static uint32_t float_as_u32(float f)
+{
+    uint32_t v;
+    memcpy(&v, &f, 4);
+    return v;
+}
+static float u32_as_float(uint32_t v)
+{
+    float f;
+    memcpy(&f, &v, 4);
+    return f;
 }
 static uint32_t sr32(SnapR *r)
 {
@@ -661,6 +681,153 @@ static bool snap_scan(GLuint *name, GLuint *gap)
     return *gap < SNAP_SCAN_GAP;
 }
 
+/*
+ * Which objects of a kind exist, to be saved: every name the bridge has a record of for the namespace (snap_ledger),
+ * and the dense names from 1 and the private range that probing finds (an object the guest only bound and set
+ * parameters on has no record), each one the host says exists, ascending.
+ *
+ * Probing alone stopped after SNAP_SCAN_GAP unused names, and a guest's names need not be dense: Mesa numbers each
+ * new texture past every name it has handed out, so a game that streams its textures (Grand Theft Auto: Chinatown
+ * Wars) holds names in the thousands with long runs of deleted ones between them, and a guest may bind a name it
+ * never generated (GTA's 65535). Those textures were left out of the state and came back as empty names: every
+ * texture the game drew with sampled as incomplete, and its HUD and world drew white.
+ */
+typedef enum { SNAP_TEXTURES, SNAP_RENDERBUFFERS, SNAP_FRAMEBUFFERS } SnapKind;
+
+static void snap_ledger_add(GHashTable *names, uint32_t name)
+{
+    if (name && gles_guest_name_ok(name)) g_hash_table_add(names, GUINT_TO_POINTER(name));
+}
+
+static void snap_ledger_keys(GHashTable *names, GHashTable *t)
+{
+    GHashTableIter it;
+    gpointer k;
+
+    if (!t) return;
+    g_hash_table_iter_init(&it, t);
+    while (g_hash_table_iter_next(&it, &k, NULL)) snap_ledger_add(names, GPOINTER_TO_UINT(k));
+}
+
+/* The contexts whose objects live in the namespace of `h`: its share group's, or `h` alone. */
+static GPtrArray *snap_namespace(GLESHost *h)
+{
+    GPtrArray *all = g_ptr_array_new();
+    GHashTableIter it;
+    gpointer v;
+
+    if (!h->group) {
+        g_ptr_array_add(all, h);
+        return all;
+    }
+    if (gles_contexts) {
+        g_hash_table_iter_init(&it, gles_contexts);
+        while (g_hash_table_iter_next(&it, NULL, &v)) {
+            if (((GLESHost *)v)->group == h->group) g_ptr_array_add(all, v);
+        }
+    }
+    return all;
+}
+
+/* The names of `kind` the bridge has a record of in the namespace of `h`. A framebuffer is its context's alone. */
+static GHashTable *snap_ledger(GLESHost *h, SnapKind kind)
+{
+    GHashTable *names = g_hash_table_new(g_direct_hash, g_direct_equal);
+    g_autoptr(GPtrArray) users = kind == SNAP_FRAMEBUFFERS ? NULL : snap_namespace(h);
+    GHashTableIter it;
+    gpointer k, v;
+
+    if (kind == SNAP_FRAMEBUFFERS) {
+        snap_ledger_keys(names, h->fbo_drawable);
+        snap_ledger_keys(names, h->fb_attach);
+        snap_ledger_add(names, h->bound_framebuffer);
+        snap_ledger_add(names, h->read_framebuffer);
+        return names;
+    }
+    /* Each image charged: every level of every texture with storage, every renderbuffer with storage. */
+    if (h->charged) {
+        g_hash_table_iter_init(&it, h->charged);
+        while (g_hash_table_iter_next(&it, &k, NULL)) {
+            uint64_t key = (uintptr_t)k;
+            unsigned what = key >> 8 & 0xff;
+            if ((kind == SNAP_TEXTURES && what == GLES_CHARGE_TEXTURE) ||
+                (kind == SNAP_RENDERBUFFERS && what == GLES_CHARGE_RENDERBUFFER)) {
+                snap_ledger_add(names, (uint32_t)(key >> 16));
+            }
+        }
+    }
+    if (kind == SNAP_TEXTURES) {
+        snap_ledger_keys(names, h->pvrtc);
+        snap_ledger_keys(names, h->surfaces);
+        snap_ledger_keys(names, h->group ? h->group->anisotropy : h->anisotropy);
+    } else {
+        snap_ledger_keys(names, h->rb_sized);
+    }
+    for (guint i = 0; i < users->len; i++) {
+        GLESHost *o = g_ptr_array_index(users, i);
+        if (kind == SNAP_TEXTURES) {
+            snap_ledger_keys(names, o->crop);
+        } else {
+            snap_ledger_add(names, o->bound_renderbuffer);
+            if (o->fbo_drawable) {
+                g_hash_table_iter_init(&it, o->fbo_drawable);
+                while (g_hash_table_iter_next(&it, NULL, &v)) snap_ledger_add(names, GPOINTER_TO_UINT(v));
+            }
+        }
+        if (o->fb_attach) {
+            g_hash_table_iter_init(&it, o->fb_attach);
+            while (g_hash_table_iter_next(&it, NULL, &v)) {
+                const GLESFbAttach *f = v;
+                for (unsigned a = 0; a < ARRAY_SIZE(f->at); a++) {
+                    if (f->at[a].type == (kind == SNAP_TEXTURES ? GL_TEXTURE : GL_RENDERBUFFER_EXT)) {
+                        snap_ledger_add(names, f->at[a].name);
+                    }
+                }
+            }
+        }
+    }
+    return names;
+}
+
+static gint snap_name_cmp(gconstpointer a, gconstpointer b)
+{
+    GLuint x = *(const GLuint *)a, y = *(const GLuint *)b;
+    return x < y ? -1 : x > y;
+}
+
+/* The objects of `kind` to save for the namespace of `h` (current): recorded or found by probing, and existing. */
+static GArray *snap_names(GLESHost *h, SnapKind kind, GLboolean (*exists)(GLuint))
+{
+    g_autoptr(GHashTable) ledger = snap_ledger(h, kind);
+    GHashTable *seen = g_hash_table_new(g_direct_hash, g_direct_equal);
+    GArray *names = g_array_new(false, false, sizeof(GLuint));
+    GHashTableIter it;
+    gpointer k;
+    unsigned missing = 0;
+
+    for (GLuint name = 1, gap = 0; snap_scan(&name, &gap); name++) {
+        if (!exists(name)) { gap++; continue; }
+        gap = 0;
+        g_array_append_val(names, name);
+        g_hash_table_add(seen, GUINT_TO_POINTER(name));
+    }
+    g_hash_table_iter_init(&it, ledger);
+    while (g_hash_table_iter_next(&it, &k, NULL)) {
+        GLuint name = GPOINTER_TO_UINT(k);
+        if (g_hash_table_contains(seen, k)) continue;
+        if (exists(name)) g_array_append_val(names, name);
+        else missing++;
+    }
+    g_array_sort(names, snap_name_cmp);
+    if (getenv("LT_STATE_GL_LOG")) {
+        static const char *const what[] = { "textures", "renderbuffers", "framebuffers" };
+        fprintf(stderr, "[gles] snapshot: %u %s (%u recorded, %u probed%s)\n", names->len, what[kind],
+                g_hash_table_size(ledger), g_hash_table_size(seen), missing ? "; some recorded ones are gone" : "");
+    }
+    g_hash_table_destroy(seen);
+    return names;
+}
+
 #ifdef GLES_HOST_EGL_ES
 /*
  * ES has no glGetTexImage and no level queries, so the native layer keeps each level's size and format
@@ -714,7 +881,7 @@ static bool snap_es_drawable_level(GLuint name, GLESEGLLevel *l)
     }
 }
 
-static void snap_put_textures(SnapW *w)
+static void snap_put_textures(SnapW *w, GLESHost *h)
 {
     GByteArray *body = g_byte_array_new();
     SnapW tw = { body };
@@ -803,7 +970,7 @@ static void snap_put_textures(SnapW *w)
     g_byte_array_free(body, true);
 }
 
-static void snap_get_textures(SnapR *r)
+static void snap_get_textures(SnapR *r, uint32_t version)
 {
     uint32_t next = sr32(r), n = sr32(r);
 
@@ -858,65 +1025,110 @@ static void snap_get_textures(SnapR *r)
         snap_drain("texture restore");
     }
 }
+
+/* Texture 0's levels aren't kept by the native layer (gles_native_level_texture), so none is saved. */
+static void snap_put_texture0(SnapW *w)
+{
+    sw32(w, 0);
+}
+
+static void snap_get_texture0(SnapR *r)
+{
+    if (sr32(r)) r->bad = true;
+}
 #else
 static bool snap_depth_ifmt(GLint ifmt);
 
-static void snap_put_textures(SnapW *w)
+#ifndef GL_TEXTURE_MAX_ANISOTROPY_EXT
+#define GL_TEXTURE_MAX_ANISOTROPY_EXT 0x84FE
+#endif
+
+/* A texture's parameters, in this order; the anisotropy where the host has it (the bridge keeps it otherwise). */
+static const GLenum snap_tex_params[] = { GL_TEXTURE_MIN_FILTER, GL_TEXTURE_MAG_FILTER, GL_TEXTURE_WRAP_S,
+                                          GL_TEXTURE_WRAP_T, GL_GENERATE_MIPMAP, GL_TEXTURE_MAX_LEVEL };
+
+/* The target a texture was first bound to (a bind to another fails), or 0 if it is none this can save. */
+static GLenum snap_texture_target(GLuint name)
+{
+    static const GLenum targets[] = { GL_TEXTURE_2D, GL_TEXTURE_RECTANGLE_ARB, GL_TEXTURE_CUBE_MAP };
+
+    for (unsigned i = 0; i < ARRAY_SIZE(targets); i++) {
+        while (glGetError() != GL_NO_ERROR) {
+        }
+        glBindTexture(targets[i], name);
+        if (glGetError() == GL_NO_ERROR) return targets[i];
+    }
+    return 0;
+}
+
+/* One texture, bound on `target`: its parameters and every level of every face, as RGBA bytes (a depth level as
+ * storage only). Cube maps (Epic Citadel's environment map) were dropped before version 9. */
+static void snap_put_texture(SnapW *tw, GLuint name, GLenum target)
+{
+    unsigned faces = target == GL_TEXTURE_CUBE_MAP ? 6 : 1;
+    GLint pack = 4;
+    GLfloat aniso = 0;
+
+    sw32(tw, name);
+    sw32(tw, target);
+    for (unsigned i = 0; i < ARRAY_SIZE(snap_tex_params); i++) {
+        GLint v = 0;
+        if (snap_tex_params[i] != GL_GENERATE_MIPMAP || target != GL_TEXTURE_CUBE_MAP) {
+            glGetTexParameteriv(target, snap_tex_params[i], &v);
+        }
+        sw32(tw, v);
+    }
+    /* 9: the anisotropy, 0 where the host has none (gles_anisotropy_kept keeps the guest's then) */
+    if (!gles_anisotropy_kept()) {
+        glGetTexParameterfv(target, GL_TEXTURE_MAX_ANISOTROPY_EXT, &aniso);
+        if (glGetError() != GL_NO_ERROR) aniso = 0;
+    }
+    sw32(tw, float_as_u32(aniso));
+    glGetIntegerv(GL_PACK_ALIGNMENT, &pack);
+    glPixelStorei(GL_PACK_ALIGNMENT, 1);
+    for (unsigned face = 0; face < faces; face++) {
+        GLenum image = faces > 1 ? GL_TEXTURE_CUBE_MAP_POSITIVE_X + face : target;
+        for (GLint lvl = 0; lvl < 13; lvl++) {
+            GLint wd = 0, ht = 0, ifmt = 0;
+            glGetTexLevelParameteriv(image, lvl, GL_TEXTURE_WIDTH, &wd);
+            glGetTexLevelParameteriv(image, lvl, GL_TEXTURE_HEIGHT, &ht);
+            glGetTexLevelParameteriv(image, lvl, GL_TEXTURE_INTERNAL_FORMAT, &ifmt);
+            if (wd <= 0 || ht <= 0) break;
+            sw32(tw, lvl + 1);
+            sw32(tw, image);
+            sw32(tw, wd);
+            sw32(tw, ht);
+            sw32(tw, ifmt);
+            if (snap_depth_ifmt(ifmt)) {
+                swbytes(tw, NULL, 0);  /* storage only, as a renderbuffer's (snap_get_texture) */
+                continue;
+            }
+            g_autofree uint8_t *px = g_malloc((size_t)wd * ht * 4);
+            glGetTexImage(image, lvl, GL_RGBA, GL_UNSIGNED_BYTE, px);
+            swbytes(tw, px, (uint32_t)wd * ht * 4);
+        }
+    }
+    glPixelStorei(GL_PACK_ALIGNMENT, pack);
+    sw32(tw, 0);
+}
+
+/* The namespace's textures (snap_names); `h` is the current context. */
+static void snap_put_textures(SnapW *w, GLESHost *h)
 {
     GByteArray *body = g_byte_array_new();
     SnapW tw = { body };
     uint32_t count = 0;
-    GLint unpack = 4;
+    g_autoptr(GArray) names = snap_names(h, SNAP_TEXTURES, glIsTexture);
 
-    for (GLuint name = 1, gap = 0; snap_scan(&name, &gap); name++) {
-        GLenum target = GL_TEXTURE_2D;
-        if (!glIsTexture(name)) { gap++; continue; }
-        gap = 0;
-        while (glGetError() != GL_NO_ERROR) {
-        }
-        glBindTexture(GL_TEXTURE_2D, name);
-        if (glGetError() != GL_NO_ERROR) {
-            target = GL_TEXTURE_RECTANGLE_ARB;
-            glBindTexture(target, name);
-            if (glGetError() != GL_NO_ERROR) {
-                fprintf(stderr, "[gles] snapshot: texture %u has an unsupported target; dropped\n", name);
-                continue;
-            }
+    for (guint i = 0; i < names->len; i++) {
+        GLuint name = g_array_index(names, GLuint, i);
+        GLenum target = snap_texture_target(name);
+        if (!target) {
+            fprintf(stderr, "[gles] snapshot: texture %u has an unsupported target; dropped\n", name);
+            continue;
         }
         count++;
-        sw32(&tw, name);
-        sw32(&tw, target);
-        {
-            static const GLenum p[] = { GL_TEXTURE_MIN_FILTER, GL_TEXTURE_MAG_FILTER, GL_TEXTURE_WRAP_S,
-                                        GL_TEXTURE_WRAP_T, GL_GENERATE_MIPMAP, GL_TEXTURE_MAX_LEVEL };
-            for (unsigned i = 0; i < ARRAY_SIZE(p); i++) {
-                GLint v = 0;
-                glGetTexParameteriv(target, p[i], &v);
-                sw32(&tw, v);
-            }
-        }
-        for (GLint lvl = 0; lvl < 13; lvl++) {
-            GLint wd = 0, ht = 0, ifmt = 0;
-            glGetTexLevelParameteriv(target, lvl, GL_TEXTURE_WIDTH, &wd);
-            glGetTexLevelParameteriv(target, lvl, GL_TEXTURE_HEIGHT, &ht);
-            glGetTexLevelParameteriv(target, lvl, GL_TEXTURE_INTERNAL_FORMAT, &ifmt);
-            if (wd <= 0 || ht <= 0) break;
-            sw32(&tw, lvl + 1);
-            sw32(&tw, wd);
-            sw32(&tw, ht);
-            sw32(&tw, ifmt);
-            if (snap_depth_ifmt(ifmt)) {
-                swbytes(&tw, NULL, 0);  /* storage only, as a renderbuffer's (snap_get_textures) */
-                continue;
-            }
-            g_autofree uint8_t *px = g_malloc((size_t)wd * ht * 4);
-            glGetIntegerv(GL_PACK_ALIGNMENT, &unpack);
-            glPixelStorei(GL_PACK_ALIGNMENT, 1);
-            glGetTexImage(target, lvl, GL_RGBA, GL_UNSIGNED_BYTE, px);
-            glPixelStorei(GL_PACK_ALIGNMENT, unpack);
-            swbytes(&tw, px, (uint32_t)wd * ht * 4);
-        }
-        sw32(&tw, 0);
+        snap_put_texture(&tw, name, target);
     }
     sw32(w, count);
     g_byte_array_append(w->b, body->data, body->len);
@@ -949,80 +1161,144 @@ static GLint snap_texture_ifmt(GLint ifmt)
     }
 }
 
-static void snap_get_textures(SnapR *r)
+/* One texture as snap_put_texture wrote it, made under its name; `zero`: the current context's own texture 0,
+ * which must be the name. */
+static void snap_get_texture(SnapR *r, uint32_t version, bool zero)
+{
+    GLuint name = sr32(r);
+    GLenum target = sr32(r);
+    GLint p[ARRAY_SIZE(snap_tex_params)];
+    GLfloat aniso = 0;
+
+    for (unsigned k = 0; k < ARRAY_SIZE(p); k++) p[k] = sr32(r);
+    if (version >= 9) aniso = u32_as_float(sr32(r));
+    if ((zero ? name || target != GL_TEXTURE_2D : !name) ||
+        (target != GL_TEXTURE_2D && target != GL_TEXTURE_RECTANGLE_ARB &&
+         (version < 9 || target != GL_TEXTURE_CUBE_MAP))) {
+        r->bad = true;
+        return;
+    }
+    glBindTexture(target, name);
+    for (uint32_t lvl; (lvl = sr32(r)) && !r->bad;) {
+        GLenum image = version >= 9 ? sr32(r) : target;
+        GLint wd = sr32(r), ht = sr32(r), ifmt = sr32(r);
+        uint32_t len;
+        const uint8_t *px = srbytes(r, &len);
+        if (lvl > 13 || (target == GL_TEXTURE_CUBE_MAP ? image < GL_TEXTURE_CUBE_MAP_POSITIVE_X ||
+                         image > GL_TEXTURE_CUBE_MAP_NEGATIVE_Z : image != target)) {
+            r->bad = true;
+            break;
+        }
+        /* The host reads wd * ht * 4 bytes: exactly the run the blob holds. */
+        if (snap_depth_ifmt(ifmt) && !len && wd > 0 && ht > 0 && wd <= 4096 && ht <= 4096 &&
+            gles_charge_texture(image, lvl - 1, (uint64_t)wd * ht * 4)) {
+            bool stencil = ifmt == GL_DEPTH_STENCIL_EXT || ifmt == GL_DEPTH24_STENCIL8_EXT;
+            gles_tex_charge.table = NULL;
+            glTexImage2D(image, lvl - 1, ifmt, wd, ht, 0, stencil ? GL_DEPTH_STENCIL_EXT : GL_DEPTH_COMPONENT,
+                         stencil ? GL_UNSIGNED_INT_24_8_EXT : GL_UNSIGNED_INT, NULL);
+        } else if (px && wd > 0 && ht > 0 && (uint64_t)wd * ht * 4 == len &&
+                   gles_charge_texture(image, lvl - 1, len)) {
+            gles_tex_charge.table = NULL;
+            glTexImage2D(image, lvl - 1, snap_texture_ifmt(ifmt), wd, ht, 0, GL_RGBA, GL_UNSIGNED_BYTE, px);
+        }
+    }
+    glTexParameteri(target, GL_TEXTURE_MIN_FILTER, p[0]);
+    glTexParameteri(target, GL_TEXTURE_MAG_FILTER, p[1]);
+    glTexParameteri(target, GL_TEXTURE_WRAP_S, p[2]);
+    glTexParameteri(target, GL_TEXTURE_WRAP_T, p[3]);
+    if (target == GL_TEXTURE_2D) glTexParameteri(target, GL_GENERATE_MIPMAP, p[4]);
+    glTexParameteri(target, GL_TEXTURE_MAX_LEVEL, p[5]);
+    if (aniso >= 1 && !gles_anisotropy_kept()) glTexParameterf(target, GL_TEXTURE_MAX_ANISOTROPY_EXT, aniso);
+}
+
+static void snap_get_textures(SnapR *r, uint32_t version)
 {
     uint32_t n = sr32(r);
     gles_unpack_tight();
     for (uint32_t i = 0; i < n && !r->bad; i++) {
-        GLuint name = sr32(r);
-        GLenum target = sr32(r);
-        GLint p[6];
-        for (int k = 0; k < 6; k++) p[k] = sr32(r);
-        glBindTexture(target, name);
-        for (uint32_t lvl; (lvl = sr32(r)) && !r->bad;) {
-            GLint wd = sr32(r), ht = sr32(r), ifmt = sr32(r);
-            uint32_t len;
-            const uint8_t *px = srbytes(r, &len);
-            /* The host reads wd * ht * 4 bytes: exactly the run the blob holds. */
-            if (snap_depth_ifmt(ifmt) && !len && wd > 0 && ht > 0 && wd <= 4096 && ht <= 4096 &&
-                gles_charge_texture(target, lvl - 1, (uint64_t)wd * ht * 4)) {
-                bool stencil = ifmt == GL_DEPTH_STENCIL_EXT || ifmt == GL_DEPTH24_STENCIL8_EXT;
-                gles_tex_charge.table = NULL;
-                glTexImage2D(target, lvl - 1, ifmt, wd, ht, 0, stencil ? GL_DEPTH_STENCIL_EXT : GL_DEPTH_COMPONENT,
-                             stencil ? GL_UNSIGNED_INT_24_8_EXT : GL_UNSIGNED_INT, NULL);
-            } else if (px && wd > 0 && ht > 0 && (uint64_t)wd * ht * 4 == len &&
-                gles_charge_texture(target, lvl - 1, len)) {
-                gles_tex_charge.table = NULL;
-                glTexImage2D(target, lvl - 1, snap_texture_ifmt(ifmt), wd, ht, 0,
-                             GL_RGBA, GL_UNSIGNED_BYTE, px);
-            }
-        }
-        glTexParameteri(target, GL_TEXTURE_MIN_FILTER, p[0]);
-        glTexParameteri(target, GL_TEXTURE_MAG_FILTER, p[1]);
-        glTexParameteri(target, GL_TEXTURE_WRAP_S, p[2]);
-        glTexParameteri(target, GL_TEXTURE_WRAP_T, p[3]);
-        if (target == GL_TEXTURE_2D) {
-            glTexParameteri(target, GL_GENERATE_MIPMAP, p[4]);
-        }
-        glTexParameteri(target, GL_TEXTURE_MAX_LEVEL, p[5]);
+        snap_get_texture(r, version, false);
+        snap_drain("texture restore");
     }
+}
+
+/* 9: the context's own texture 0, which a guest can upload to like any other (it is per context, so not in the
+ * namespace's objects). */
+static void snap_put_texture0(SnapW *w)
+{
+    GLint wd = 0;
+
+    glBindTexture(GL_TEXTURE_2D, 0);
+    glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_WIDTH, &wd);
+    sw32(w, wd > 0);
+    if (wd > 0) snap_put_texture(w, 0, GL_TEXTURE_2D);
+    snap_drain("texture 0");
+}
+
+static void snap_get_texture0(SnapR *r)
+{
+    if (!sr32(r)) return;
+    gles_unpack_tight();
+    snap_get_texture(r, SNAP_VERSION, true);
+    snap_drain("texture 0");
 }
 #endif
 
-static void snap_put_renderbuffers(SnapW *w)
+#ifndef GL_RENDERBUFFER_SAMPLES_EXT
+#define GL_RENDERBUFFER_SAMPLES_EXT 0x8CAB
+#endif
+
+static void snap_put_renderbuffers(SnapW *w, GLESHost *h)
 {
     GByteArray *body = g_byte_array_new();
     SnapW bw = { body };
-    uint32_t count = 0;
-    for (GLuint name = 1, gap = 0; snap_scan(&name, &gap); name++) {
-        GLint wd = 0, ht = 0, ifmt = 0;
-        if (!glIsRenderbufferEXT(name)) { gap++; continue; }
-        gap = 0;
-        count++;
+    g_autoptr(GArray) names = snap_names(h, SNAP_RENDERBUFFERS, glIsRenderbufferEXT);
+
+    for (guint i = 0; i < names->len; i++) {
+        GLuint name = g_array_index(names, GLuint, i);
+        GLint wd = 0, ht = 0, ifmt = 0, samples = 0;
         glBindRenderbufferEXT(GL_RENDERBUFFER_EXT, name);
         glGetRenderbufferParameterivEXT(GL_RENDERBUFFER_EXT, GL_RENDERBUFFER_WIDTH_EXT, &wd);
         glGetRenderbufferParameterivEXT(GL_RENDERBUFFER_EXT, GL_RENDERBUFFER_HEIGHT_EXT, &ht);
         glGetRenderbufferParameterivEXT(GL_RENDERBUFFER_EXT, GL_RENDERBUFFER_INTERNAL_FORMAT_EXT, &ifmt);
+#ifdef GLES_HOST_MULTISAMPLE
+        /* 9: APPLE_framebuffer_multisample's samples (gles_renderbuffer_storage_multisample), 0 for none */
+        if (gles_multisample_on()) {
+            glGetRenderbufferParameterivEXT(GL_RENDERBUFFER_EXT, GL_RENDERBUFFER_SAMPLES_EXT, &samples);
+            if (glGetError() != GL_NO_ERROR) samples = 0;
+        }
+#endif
         sw32(&bw, name);
         sw32(&bw, wd);
         sw32(&bw, ht);
         sw32(&bw, ifmt);
+        sw32(&bw, samples);
     }
-    sw32(w, count);
+    sw32(w, names->len);
     g_byte_array_append(w->b, body->data, body->len);
     g_byte_array_free(body, true);
 }
 
-static void snap_get_renderbuffers(SnapR *r)
+static void snap_get_renderbuffers(SnapR *r, uint32_t version)
 {
     uint32_t n = sr32(r);
     for (uint32_t i = 0; i < n && !r->bad; i++) {
         GLuint name = sr32(r);
         GLint wd = sr32(r), ht = sr32(r), ifmt = sr32(r);
+        uint32_t samples = version >= 9 ? sr32(r) : 0;
+        if (!name || samples > 16) {
+            r->bad = true;
+            break;
+        }
         glBindRenderbufferEXT(GL_RENDERBUFFER_EXT, name);
-        if (wd > 0 && ht > 0 &&
+        if (wd > 0 && ht > 0 && wd <= 4096 && ht <= 4096 &&
             gles_charge(gles_charge_table(false), gles_charge_key(GLES_CHARGE_RENDERBUFFER, name, 0, 0),
-                        (uint64_t)wd * ht * 4, NULL)) {
+                        (uint64_t)wd * ht * 4 * MAX(samples, 1u), NULL)) {
+#ifdef GLES_HOST_MULTISAMPLE
+            if (samples && gles_multisample_on()) {
+                gles_ms_storage(GL_RENDERBUFFER_EXT, samples, ifmt, wd, ht);
+                continue;
+            }
+#endif
             glRenderbufferStorageEXT(GL_RENDERBUFFER_EXT, ifmt, wd, ht);
         }
     }
@@ -1032,14 +1308,18 @@ static const GLenum snap_attachments[] = {
     GL_COLOR_ATTACHMENT0_EXT, GL_DEPTH_ATTACHMENT_EXT, GL_STENCIL_ATTACHMENT_EXT,
 };
 
-static void snap_put_framebuffers(SnapW *w)
+/* The framebuffers of the current context `h`: a container object, which a desktop host shares with no other
+ * context, so each context's are saved with it (version 9; before, only those of the context that carried its share
+ * group's objects were). */
+static void snap_put_framebuffers(SnapW *w, GLESHost *h)
 {
     GByteArray *body = g_byte_array_new();
     SnapW fw = { body };
     uint32_t count = 0;
-    for (GLuint name = 1, gap = 0; snap_scan(&name, &gap); name++) {
-        if (!glIsFramebufferEXT(name)) { gap++; continue; }
-        gap = 0;
+    g_autoptr(GArray) names = snap_names(h, SNAP_FRAMEBUFFERS, glIsFramebufferEXT);
+
+    for (guint n = 0; n < names->len; n++) {
+        GLuint name = g_array_index(names, GLuint, n);
         count++;
         glBindFramebufferEXT(GL_FRAMEBUFFER_EXT, name);
         sw32(&fw, name);
@@ -1085,6 +1365,10 @@ static void snap_get_framebuffers(SnapR *r)
         GLuint name = sr32(r);
         GLint seen[ARRAY_SIZE(snap_attachments)][2];
         GLenum status;
+        if (!name) {
+            r->bad = true;
+            break;
+        }
         glBindFramebufferEXT(GL_FRAMEBUFFER_EXT, name);
         for (unsigned k = 0; k < ARRAY_SIZE(snap_attachments); k++) {
             GLint type = sr32(r), obj = sr32(r), lvl = sr32(r), target = sr32(r);
@@ -1106,6 +1390,44 @@ static void snap_get_framebuffers(SnapR *r)
     }
 }
 
+/* 9: the guest's own text of each shader (gles_glsl_source_table), which glGetShaderSource answers with; the host
+ * holds the translated text, which is what is compiled again. */
+static void snap_put_glsl_source(SnapW *w)
+{
+    GHashTable *t = *gles_glsl_source_table();
+    GHashTableIter it;
+    gpointer k, v;
+
+    sw32(w, t ? g_hash_table_size(t) : 0);
+    if (!t) return;
+    g_hash_table_iter_init(&it, t);
+    while (g_hash_table_iter_next(&it, &k, &v)) {
+        sw32(w, GPOINTER_TO_UINT(k));
+        swbytes(w, v, strlen(v));
+    }
+}
+
+static void snap_get_glsl_source(SnapR *r)
+{
+    GHashTable **t = gles_glsl_source_table();
+    uint32_t n = sr32(r);
+
+    if (n > GLES_MAX_NAMES) {
+        r->bad = true;
+        return;
+    }
+    for (uint32_t i = 0; i < n && !r->bad; i++) {
+        uint32_t guest = sr32(r), len;
+        const uint8_t *src = srbytes(r, &len);
+        if (!src || len > GLES_MAX_STRING) {
+            r->bad = true;
+            break;
+        }
+        if (!*t) *t = g_hash_table_new_full(g_direct_hash, g_direct_equal, NULL, g_free);
+        g_hash_table_replace(*t, GUINT_TO_POINTER(guest), g_strndup((const char *)src, len));
+    }
+}
+
 /* Shaders and programs: saved under their guest ids, recreated with new host
  * ids. Programs link against their shaders, so shaders go first. */
 static void snap_put_glsl(SnapW *w)
@@ -1117,12 +1439,12 @@ static void snap_put_glsl(SnapW *w)
 
     sw32(w, *next);
     /* An ES1 context has no programs to ask about (and none in its table: iOS shares no objects across APIs). */
-    if (!snap_shaders()) {
+    if (!snap_shaders() || !*t) {
         sw32(w, 0);
+        snap_put_glsl_source(w);
         return;
     }
-    sw32(w, *t ? g_hash_table_size(*t) : 0);
-    if (!*t) return;
+    sw32(w, g_hash_table_size(*t));
     for (int pass = 0; pass < 2; pass++) {
         g_hash_table_iter_init(&it, *t);
         while (g_hash_table_iter_next(&it, &k, &v)) {
@@ -1209,6 +1531,7 @@ static void snap_put_glsl(SnapW *w)
             g_byte_array_free(body, true);
         }
     }
+    snap_put_glsl_source(w);
 }
 
 static void snap_set_uniform(GLint loc, GLenum type, const GLfloat *v)
@@ -1230,7 +1553,7 @@ static void snap_set_uniform(GLint loc, GLenum type, const GLfloat *v)
     }
 }
 
-static void snap_get_glsl(SnapR *r)
+static void snap_get_glsl(SnapR *r, uint32_t version)
 {
     uint32_t *next;
     GHashTable **t = gles_glsl_table(&next);
@@ -1301,30 +1624,32 @@ static void snap_get_glsl(SnapR *r)
             }
         }
     }
+    if (version >= 9) snap_get_glsl_source(r);
 }
 
-/* All objects of the namespace current in the bound context. */
-static void snap_put_objects(SnapW *w)
+/* All shared objects of the namespace of `h`, the current context. Its framebuffers go with each context
+ * (snap_put_context). */
+static void snap_put_objects(SnapW *w, GLESHost *h)
 {
-    snap_put_textures(w);
+    snap_put_textures(w, h);
     snap_drain("textures");
-    snap_put_renderbuffers(w);
+    snap_put_renderbuffers(w, h);
     snap_drain("renderbuffers");
-    snap_put_framebuffers(w);
-    snap_drain("framebuffers");
     snap_put_glsl(w);
     snap_drain("shaders and programs");
 }
 
-static void snap_get_objects(SnapR *r)
+static void snap_get_objects(SnapR *r, uint32_t version)
 {
-    snap_get_textures(r);
+    snap_get_textures(r, version);
     snap_drain("textures");
-    snap_get_renderbuffers(r);
+    snap_get_renderbuffers(r, version);
     snap_drain("renderbuffers");
-    snap_get_framebuffers(r);
-    snap_drain("framebuffers");
-    snap_get_glsl(r);
+    if (version < 9) {
+        snap_get_framebuffers(r);
+        snap_drain("framebuffers");
+    }
+    snap_get_glsl(r, version);
     snap_drain("shaders and programs");
 }
 
@@ -1402,6 +1727,122 @@ static GLESVao *snap_get_vao(SnapR *r, GHashTable *buffers)
     return v;
 }
 
+/*
+ * 9: what the bridge keeps for a context beside its GL objects. Each was guest state that a load had lost: the
+ * attachments the guest made (which framebuffer is a depthless drawable, issue 21, and what
+ * glGetFramebufferAttachmentParameteriv answers), glDrawTexOES crop rects, the read framebuffer of
+ * APPLE_framebuffer_multisample, the name counters, ES 2 attribute values as the guest set them, matrices kept past
+ * the host's stack depth, the guest process that owns the context (so its exit frees it), and the drawable's
+ * private objects that its init made.
+ */
+static void snap_put_bridge(SnapW *w, GLESHost *h)
+{
+    GHashTableIter it;
+    gpointer k, v;
+
+    sw32(w, h->read_framebuffer);
+    sw32(w, h->fb_next);
+    sw32(w, h->rb_next);
+    sw32(w, h->tex_next);
+    sw32(w, h->owner.pid);
+    sw32(w, h->owner.sec);
+    sw32(w, h->owner.usec);
+    sw32(w, h->stencil);
+    sw32(w, h->drawable_depth_format);
+    sw32(w, h->fbo_color);
+    for (unsigned i = 0; i < GLES_MAX_ATTRIBS; i++) {
+        sw32(w, h->attr_value_set[i]);
+        swbytes(w, h->attr_value[i], sizeof(h->attr_value[i]));
+    }
+    sw32(w, h->matrices_kept);
+    for (unsigned i = 0; i < GLES_MATRIX_STACKS; i++) {
+        uint32_t kept = MIN(h->matrix_stack[i].kept, GLES_KEPT_MATRICES);
+        sw32(w, kept);
+        swbytes(w, h->matrix_stack[i].m, kept * sizeof(h->matrix_stack[i].m[0]));
+    }
+    sw32(w, h->fb_attach ? g_hash_table_size(h->fb_attach) : 0);
+    if (h->fb_attach) {
+        g_hash_table_iter_init(&it, h->fb_attach);
+        while (g_hash_table_iter_next(&it, &k, &v)) {
+            sw32(w, GPOINTER_TO_UINT(k));
+            swbytes(w, v, sizeof(GLESFbAttach));
+        }
+    }
+    sw32(w, h->crop ? g_hash_table_size(h->crop) : 0);
+    if (h->crop) {
+        g_hash_table_iter_init(&it, h->crop);
+        while (g_hash_table_iter_next(&it, &k, &v)) {
+            sw32(w, GPOINTER_TO_UINT(k));
+            swbytes(w, v, 4 * sizeof(GLint));
+        }
+    }
+}
+
+static void snap_get_bridge(SnapR *r, GLESHost *h)
+{
+    uint32_t n, len, total = 0;
+
+    h->read_framebuffer = sr32(r);
+    h->fb_next = sr32(r);
+    h->rb_next = sr32(r);
+    h->tex_next = sr32(r);
+    h->owner.pid = sr32(r);
+    h->owner.sec = sr32(r);
+    h->owner.usec = sr32(r);
+    h->stencil = sr32(r);
+    h->drawable_depth_format = sr32(r);
+    h->fbo_color = sr32(r);
+    for (unsigned i = 0; i < GLES_MAX_ATTRIBS; i++) {
+        const uint8_t *p;
+        h->attr_value_set[i] = sr32(r) != 0;
+        p = srbytes(r, &len);
+        if (p && len == sizeof(h->attr_value[i])) memcpy(h->attr_value[i], p, len);
+        else r->bad = true;
+    }
+    h->matrices_kept = sr32(r);
+    for (unsigned i = 0; i < GLES_MATRIX_STACKS && !r->bad; i++) {
+        uint32_t kept = sr32(r);
+        const uint8_t *p = srbytes(r, &len);
+        if (kept > GLES_KEPT_MATRICES || !p || len != kept * sizeof(h->matrix_stack[i].m[0])) {
+            r->bad = true;
+            break;
+        }
+        h->matrix_stack[i].kept = kept;
+        memcpy(h->matrix_stack[i].m, p, len);
+        total += kept;
+    }
+    if (total != h->matrices_kept) r->bad = true;
+    n = sr32(r);
+    if (n > GLES_MAX_NAMES) r->bad = true;
+    for (uint32_t i = 0; i < n && !r->bad; i++) {
+        uint32_t name = sr32(r);
+        const uint8_t *p = srbytes(r, &len);
+        GLESFbAttach *f;
+        if (!name || !gles_guest_name_ok(name) || !p || len != sizeof(GLESFbAttach)) {
+            r->bad = true;
+            break;
+        }
+        f = g_memdup2(p, len);
+        for (unsigned a = 0; a < ARRAY_SIZE(f->at); a++) {
+            if (f->at[a].type && f->at[a].type != GL_TEXTURE && f->at[a].type != GL_RENDERBUFFER_EXT) r->bad = true;
+        }
+        if (!h->fb_attach) h->fb_attach = g_hash_table_new_full(g_direct_hash, g_direct_equal, NULL, g_free);
+        g_hash_table_replace(h->fb_attach, GUINT_TO_POINTER(name), f);
+    }
+    n = sr32(r);
+    if (n > GLES_MAX_NAMES) r->bad = true;
+    for (uint32_t i = 0; i < n && !r->bad; i++) {
+        uint32_t name = sr32(r);
+        const uint8_t *p = srbytes(r, &len);
+        if (!p || len != 4 * sizeof(GLint)) {
+            r->bad = true;
+            break;
+        }
+        if (!h->crop) h->crop = g_hash_table_new_full(g_direct_hash, g_direct_equal, NULL, g_free);
+        g_hash_table_replace(h->crop, GUINT_TO_POINTER(name), g_memdup2(p, len));
+    }
+}
+
 static void snap_put_host(SnapW *w, GLESHost *h)
 {
     sw32(w, h->api_version);
@@ -1455,6 +1896,7 @@ static void snap_put_host(SnapW *w, GLESHost *h)
             snap_put_vao(w, value);
         }
     }
+    snap_put_bridge(w, h);
 }
 
 static void snap_get_host(SnapR *r, GLESHost *h, uint32_t version)
@@ -1557,6 +1999,7 @@ static void snap_get_host(SnapR *r, GLESHost *h, uint32_t version)
             r->bad = true;
         }
     }
+    if (version >= 9) snap_get_bridge(r, h);
 }
 
 /* ---- sections ------------------------------------------------------------- */
@@ -1632,7 +2075,7 @@ static void snap_get_pages(SnapR *r, GHashTable *surfaces)
 
 /* The namespace-wide tables of a group, or of a context with no group. */
 static void snap_put_tables(SnapW *w, GHashTable *buffers, GHashTable *surfaces,
-                            GHashTable *rb_sized, GHashTable *pvrtc, uint32_t next_buffer)
+                            GHashTable *rb_sized, GHashTable *pvrtc, uint32_t next_buffer, GHashTable *anisotropy)
 {
     sw32(w, next_buffer);
     snap_put_buffers(w, buffers);
@@ -1640,6 +2083,8 @@ static void snap_put_tables(SnapW *w, GHashTable *buffers, GHashTable *surfaces,
     snap_put_map(w, rb_sized, 0);
     snap_put_map(w, pvrtc, sizeof(GLESPVRTC));
     snap_put_pages(w, surfaces);
+    /* 9: the anisotropy the bridge keeps per texture where the host has none (gles_anisotropy_set) */
+    snap_put_map(w, anisotropy, sizeof(GLfloat));
 }
 
 /* A surface gles_bind_surface would have accepted, its page list still to come (npages 0, as a
@@ -1656,7 +2101,7 @@ static bool snap_surface_ok(GLESSurface *s)
 }
 
 static uint32_t snap_get_tables(SnapR *r, GHashTable *buffers, GHashTable *surfaces,
-                                GHashTable *rb_sized, GHashTable *pvrtc, uint32_t version)
+                                GHashTable *rb_sized, GHashTable *pvrtc, GHashTable **anisotropy, uint32_t version)
 {
     GHashTableIter it;
     gpointer k, v;
@@ -1670,6 +2115,10 @@ static uint32_t snap_get_tables(SnapR *r, GHashTable *buffers, GHashTable *surfa
     snap_get_map(r, rb_sized, 0, 0);
     snap_get_map(r, pvrtc, version >= 8 ? sizeof(GLESPVRTC) : offsetof(GLESPVRTC, immutable_levels), sizeof(GLESPVRTC));
     if (version >= 5) snap_get_pages(r, surfaces);
+    if (version >= 9) {
+        *anisotropy = g_hash_table_new_full(g_direct_hash, g_direct_equal, NULL, g_free);
+        snap_get_map(r, *anisotropy, sizeof(GLfloat), sizeof(GLfloat));
+    }
     return next;
 }
 
@@ -1748,7 +2197,7 @@ static void snap_put_context(SnapW *w, uint32_t handle, GLESHost *h, bool object
     sw32(w, handle);
     sw32(w, h->group ? gles_group_handle(h->group) : 0);
     if (!h->group) {
-        snap_put_tables(w, h->buffers, h->surfaces, h->rb_sized, h->pvrtc, h->next_buffer_name);
+        snap_put_tables(w, h->buffers, h->surfaces, h->rb_sized, h->pvrtc, h->next_buffer_name, h->anisotropy);
     }
     snap_put_host(w, h);
     sw32(w, h->inited && objects);
@@ -1758,8 +2207,34 @@ static void snap_put_context(SnapW *w, uint32_t handle, GLESHost *h, bool object
     snap_put_queries(w,h);
     snap_capture_gl(&s);
     swbytes(w, &s, sizeof(s));
-    if (objects) snap_put_objects(w);
+    if (objects) snap_put_objects(w, h);
+    snap_put_framebuffers(w, h);
+    snap_drain("framebuffers");
+    snap_put_texture0(w);
     snap_apply_gl(&s, false);        /* the object scan moved bindings */
+}
+
+/*
+ * What a context's init (gles_host_init) made beside the objects a state carries, for a state from before version 9
+ * saved it: the drawable's depth format, and its color-only framebuffer (gles_drawable_depthless). A saved one the
+ * state didn't bring back is forgotten, so the drawable falls back to its framebuffer with depth.
+ */
+static void snap_rebuild_host(GLESHost *h, uint32_t version)
+{
+    if (version >= 9) {
+        if (h->fbo_color && !glIsFramebufferEXT(h->fbo_color)) h->fbo_color = 0;
+        if (h->stencil && !glIsRenderbufferEXT(h->stencil)) h->stencil = 0;
+        return;
+    }
+#ifdef GLES_HOST_EGL_ES
+    h->drawable_depth_format = gles_drawable_depth_select((const char *)glGetString(GL_VERSION),
+                                                          (const char *)glGetString(GL_EXTENSIONS),
+                                                          gles_egl_current->api);
+#else
+    h->drawable_depth_format = GL_DEPTH24_STENCIL8_EXT;
+#endif
+    if (h->fbo && h->tex) h->fbo_color = gles_drawable_color_fbo(h->tex);
+    snap_drain("drawable rebuild");
 }
 
 static uint32_t gles_group_handle(GLESGroup *group)
@@ -1803,7 +2278,13 @@ static GByteArray *gles_snapshot_save(void)
     while (g_hash_table_iter_next(&it, &k, &v)) {
         GLESGroup *g = v;
         sw32(&w, GPOINTER_TO_UINT(k));
-        snap_put_tables(&w, g->buffers, g->surfaces, g->rb_sized, g->pvrtc, g->next_buffer_name);
+        snap_put_tables(&w, g->buffers, g->surfaces, g->rb_sized, g->pvrtc, g->next_buffer_name, g->anisotropy);
+        /* 9: the process that owns the group (gles_owner_free) and its name counters */
+        sw32(&w, g->owner.pid);
+        sw32(&w, g->owner.sec);
+        sw32(&w, g->owner.usec);
+        sw32(&w, g->rb_next);
+        sw32(&w, g->tex_next);
     }
     sw32(&w, g_hash_table_size(gles_contexts) + 1);
     snap_put_context(&w, 0, &gh_legacy, true);
@@ -1922,7 +2403,15 @@ static bool gles_snapshot_load(const uint8_t *p, size_t n)
         g->rb_sized = g_hash_table_new(g_direct_hash, g_direct_equal);
         g->pvrtc = snap_new_owned();
         g->charged = g_hash_table_new(g_direct_hash, g_direct_equal);
-        g->next_buffer_name = snap_get_tables(&r, g->buffers, g->surfaces, g->rb_sized, g->pvrtc, version);
+        g->next_buffer_name = snap_get_tables(&r, g->buffers, g->surfaces, g->rb_sized, g->pvrtc, &g->anisotropy,
+                                              version);
+        if (version >= 9) {
+            g->owner.pid = sr32(&r);
+            g->owner.sec = sr32(&r);
+            g->owner.usec = sr32(&r);
+            g->rb_next = sr32(&r);
+            g->tex_next = sr32(&r);
+        }
         g_hash_table_insert(gles_groups, GUINT_TO_POINTER(handle), g);
     }
     ncontexts = sr32(&r);
@@ -1954,7 +2443,8 @@ static bool gles_snapshot_load(const uint8_t *p, size_t n)
             h->surfaces = snap_new_owned();
             h->rb_sized = g_hash_table_new(g_direct_hash, g_direct_equal);
             h->pvrtc = snap_new_owned();
-            h->next_buffer_name = snap_get_tables(&r, h->buffers, h->surfaces, h->rb_sized, h->pvrtc, version);
+            h->next_buffer_name = snap_get_tables(&r, h->buffers, h->surfaces, h->rb_sized, h->pvrtc, &h->anisotropy,
+                                                  version);
         }
         snap_get_host(&r, h, version);
         objects = sr32(&r);
@@ -1985,7 +2475,13 @@ static bool gles_snapshot_load(const uint8_t *p, size_t n)
         gles_charge_drawable(h->drawable_width, h->drawable_height, NULL);
         h->iosurface = false;
         if (!handle) qatomic_inc(&gles_live_contexts);
-        if (objects) snap_get_objects(&r);
+        if (objects) snap_get_objects(&r, version);
+        if (version >= 9) {
+            snap_get_framebuffers(&r);
+            snap_drain("framebuffers");
+            snap_get_texture0(&r);
+        }
+        snap_rebuild_host(h, version);
         snap_apply_gl(&s, true);
         snap_restore_queries(h);
     }
