@@ -39,16 +39,14 @@ static struct {
 } gh;
 #include "slice.h"
 
-static GLint get(uint32_t pname)
-{
+static GLint get(uint32_t pname) {
     GLint v = -1;
 
     assert(gles_client_array_get(pname, &v));
     return v;
 }
 
-int main(void)
-{
+int main(void) {
     GLint v = 7;
 
     /* A new context: GL's initial layouts (the normal array's size is preset to 3, as gles-host.c does). */
@@ -60,17 +58,18 @@ int main(void)
     assert(get(GL_CLIENT_ACTIVE_TEXTURE) == GL_TEXTURE0);
 
     /* What the guest set, GL_FIXED included (the host would say GL_FLOAT, stride 0, for its widened copy). */
-    gh.vertex = (GLESArray){ 3, GL_FIXED, 24 };
-    gh.color = (GLESArray){ 4, GL_UNSIGNED_BYTE, 24 };
+    gh.vertex = (GLESArray){3, GL_FIXED, 24};
+    gh.color = (GLESArray){4, GL_UNSIGNED_BYTE, 24};
     gh.normal.type = GL_SHORT;
     gh.normal.stride = 8;
-    assert(get(GL_VERTEX_ARRAY_SIZE) == 3 && get(GL_VERTEX_ARRAY_TYPE) == GL_FIXED && get(GL_VERTEX_ARRAY_STRIDE) == 24);
+    assert(get(GL_VERTEX_ARRAY_SIZE) == 3 && get(GL_VERTEX_ARRAY_TYPE) == GL_FIXED &&
+           get(GL_VERTEX_ARRAY_STRIDE) == 24);
     assert(get(GL_COLOR_ARRAY_SIZE) == 4 && get(GL_COLOR_ARRAY_TYPE) == GL_UNSIGNED_BYTE &&
            get(GL_COLOR_ARRAY_STRIDE) == 24);
     assert(get(GL_NORMAL_ARRAY_TYPE) == GL_SHORT && get(GL_NORMAL_ARRAY_STRIDE) == 8);
 
     /* Texture coordinates answer for the client-active unit alone. */
-    gh.texcoord[1] = (GLESArray){ 2, GL_SHORT, 4 };
+    gh.texcoord[1] = (GLESArray){2, GL_SHORT, 4};
     assert(get(GL_TEXTURE_COORD_ARRAY_SIZE) == 4);
     gh.client_active_unit = 1;
     assert(get(GL_TEXTURE_COORD_ARRAY_SIZE) == 2 && get(GL_TEXTURE_COORD_ARRAY_TYPE) == GL_SHORT &&
