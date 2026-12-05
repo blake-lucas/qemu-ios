@@ -1,12 +1,15 @@
 /* Mixed old/new completions retain their fence and their own wire layout.
+ * SLICE hw/arm/s5l8920_vxd.c define VXD_LOG
  * SLICE hw/arm/s5l8920_vxd.c fn vxd_complete
  */
 #include <assert.h>
+#include <inttypes.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 #define QEMU_CLOCK_VIRTUAL 0
+#define QEMU_CLOCK_REALTIME 1
 #define MSG_CMD_COMPLETED 0xc0
 typedef struct S5L8920VXDState {
     unsigned pending;
@@ -14,6 +17,7 @@ typedef struct S5L8920VXDState {
     bool compact[16];
     int64_t due[16];
     void *done;
+    FILE *trace;
 } S5L8920VXDState;
 static int64_t now, armed;
 static uint32_t reply[16][5];
