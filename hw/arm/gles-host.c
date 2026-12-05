@@ -9222,9 +9222,6 @@ static bool gles_es2_call(CPUState *cpu, uint32_t slot, uint32_t argc,
     if (gles_program_uniform(cpu, slot, argc, ga, r)) {
         return true;
     }
-    if (gles_debug_marker_call(cpu, slot, argc, ga, r)) {
-        return true;
-    }
 
     memcpy(a, ga, MIN(argc, 10) * sizeof(*a));
     switch (slot) {             /* guest shader/program ids -> host ids */
@@ -10716,6 +10713,9 @@ static int64_t gles_host_call_1(CPUState *cpu, uint32_t slot, uint32_t ctx,
         return 0;
     }
 
+    case GLES_ID_glIsBuffer:                    /* buffer: a name some bind or glGenBuffers made a buffer */
+        return a[0] && gh.buffers && g_hash_table_contains(gh.buffers, GUINT_TO_POINTER(a[0]));
+
     case GLES_SLOT_GET_BUFFER_PARAMETERIV: {    /* target, pname, params */
         GLESBuffer *b = gles_buffer_bound(a[0]);
         uint32_t v;
@@ -11989,7 +11989,13 @@ static int64_t gles_host_call_1(CPUState *cpu, uint32_t slot, uint32_t ctx,
         return 0;
     }
 
-    default:
+    default: {
+        int64_t r;
+
+        /* No host GL behind these, so they answer in ES 1 contexts too (iOS's ES 1.1 has the extensions). */
+        if (gles_debug_marker_call(cpu, slot, argc, a, &r)) {
+            return r;
+        }
         /* On Android every ES2 core entry is NULL in an ES1 context's
          * dispatch (see gles_native_BlendEquation), so an ES2 slot from an
          * ES1 guest context would jump to address 0: it takes the unhandled
@@ -11998,7 +12004,6 @@ static int64_t gles_host_call_1(CPUState *cpu, uint32_t slot, uint32_t ctx,
         if (gh.api_version == 2)
 #endif
         {
-            int64_t r;
             if (gles_es2_call(cpu, slot, argc, a, &r)) {
                 return r;
             }
@@ -12022,6 +12027,7 @@ static int64_t gles_host_call_1(CPUState *cpu, uint32_t slot, uint32_t ctx,
         gles_reject(GL_INVALID_OPERATION);
         if (slot == GLES_ID_glDrawRangeElements) gles_debug_mark();     /* a draw that went nowhere */
         return 0;
+    }
     }
 }
 
