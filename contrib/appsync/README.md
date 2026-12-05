@@ -32,8 +32,9 @@ kernel honors no AMFI boot argument (only its trust table, or amfid's answer, le
 - installd: before validating, the app bundle's 32-bit ARM Mach-O pages are re-hashed into their existing code
   directories (a decrypted store copy changed its first page). Nothing else in the signature changes; a file without
   a code signature is left alone (and won't launch).
-- amfid: where libmis refuses a file, the hook answers with the file's code directory hash (SHA-256 over SHA-1, as
-  the kernel picks), which amfid hands to the kernel.
+- amfid: where libmis refuses a file, the hook answers with the hash of the file's primary code directory (slot 0,
+  by its own hash type, as 14G61's kernel checks it; a SHA-256 alternate's hash gets "Possible race detected"), which
+  amfid hands to the kernel.
 
 Older iOS keep the insertion and interposition path above, unchanged.
 
