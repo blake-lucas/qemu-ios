@@ -2266,6 +2266,14 @@ static void portable_key_pump(void *unused)
 {
     uint16_t event = 0;
     bool more;
+    /* usb-kbd holds 16 events and drops the rest, and the guest reads none until it has configured the device
+     * (a second or two after the plug-in): hold everything back until then. */
+    Object *kbd = object_resolve_path_type("", "usb-kbd", NULL);
+    if (!kbd || USB_DEVICE(kbd)->configuration == 0) {
+        if (qatomic_read(&portable_key_attached) && portable_key_count)
+            timer_mod(portable_key_timer, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + 100);
+        return;
+    }
     g_mutex_lock(&portable_key_lock);
     if (portable_key_count) {
         event = portable_key_ring[portable_key_head];
