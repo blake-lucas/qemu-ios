@@ -6,7 +6,7 @@
  * SLICE hw/arm/gles-host.c define GLES_PRIVATE_NAME
  * SLICE hw/arm/gles-host.c define GLES_MAX_ATTRIBS
  * SLICE hw/arm/gles-host.c define GLES_MAX_STRING
- * SLICE hw/arm/gles-host.c fn gles_private_name gles_es2_glsl gles_reject gles_texture_begin
+ * SLICE hw/arm/gles-host.c fn gles_private_name gles_glsl_layout_locations gles_es2_glsl gles_reject gles_texture_begin
  * SLICE:fetch hw/arm/gles-framebuffer-fetch.h file
  * SLICE:clip hw/arm/gles-clip-distance.h file
  * SLICE:link hw/arm/gles-host.c fn gles_bind_layout_locations gles_link_program

@@ -6,7 +6,7 @@
  * copy; a shader without the extension is left as it came.
  *
  * SLICE hw/arm/gles-framebuffer-fetch.h fn gles_extension_prefix_end
- * SLICE hw/arm/gles-host.c fn gles_es2_glsl gles_es2_fetch_glsl gles_es2_fetch_refresh
+ * SLICE hw/arm/gles-host.c fn gles_glsl_layout_locations gles_es2_glsl gles_es2_fetch_glsl gles_es2_fetch_refresh
  * CFLAGS -Wno-deprecated-declarations -framework OpenGL
  * PKG glib-2.0
  */

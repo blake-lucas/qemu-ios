@@ -13,7 +13,7 @@
  * SLICE:defs hw/arm/gles-host.c define GLES_MAX_ATTRIBS
  * SLICE:defs hw/arm/gles-host.c define GLES_MAX_STRING
  * SLICE:clip hw/arm/gles-clip-distance.h fn gles_clip_source
- * SLICE hw/arm/gles-host.c fn gles_bind_layout_locations gles_es2_glsl
+ * SLICE hw/arm/gles-host.c fn gles_bind_layout_locations gles_glsl_layout_locations gles_es2_glsl
  * CFLAGS -I$ROOT/include -Wno-pointer-to-int-cast -Wno-pointer-bool-conversion -framework OpenGL -framework VideoToolbox -framework CoreVideo -framework CoreMedia -framework CoreFoundation
  * PKG glib-2.0
  */

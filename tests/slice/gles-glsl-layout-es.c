@@ -98,6 +98,11 @@ int main(int argc, char **argv)
     static const char es3[] = "#version 300 es\nlayout(location = 1) in vec4 p;\nvoid main() { gl_Position = p; }\n";
     g_autofree char *a = rewrite(plain), *b = rewrite(es3);
     assert(!strcmp(a, plain) && !strcmp(b, es3));
-    puts("PASS: ES 1.00 attribute layout(location) kept as comments, #extension blanked, locations bound; ES 3 untouched");
+    /* The #extension alone (`: require` fails on Adreno, which doesn't list it): blanked, the rest as it was. */
+    static const char req[] = "#extension GL_EXT_separate_shader_objects : require\nattribute vec4 p;\n"
+                              "void main() { gl_Position = p; }\n";
+    g_autofree char *c = rewrite(req);
+    assert(!strcmp(c, req + strlen("#extension GL_EXT_separate_shader_objects : require")));
+    puts("PASS: ES 1.00 attribute layout(location) kept as comments, #extension blanked (also alone), locations bound; ES 3 untouched");
     return 0;
 }

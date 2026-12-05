@@ -8069,12 +8069,14 @@ static char *gles_glsl_trim_directives(const char *src)
  * EXT_separate_shader_objects allows layout(location = N) on vertex attributes in GLSL ES 1.00 (iOS 10's system
  * shaders use it: the Siri waveform). Desktop GLSL 1.20 rejects it, and so do ANGLE and Mesa's ES compiler though
  * they list the extension (native Adreno takes it). Each location is kept in a comment, which
- * gles_bind_layout_locations() binds before the link, and the #extension line is blanked (line numbers kept).
- * ES 3 shaders, where layout is the language's own, are left alone.
+ * gles_bind_layout_locations() binds before the link, and the #extension line is blanked (line numbers kept), also
+ * in a shader with no layout: Adreno doesn't list the extension, so `: require` would fail there. ES 3 shaders, where
+ * layout is the language's own, are left alone.
  */
 static void gles_glsl_layout_locations(GString *out)
 {
-    if (!strstr(out->str, "layout") || strstr(out->str, "#version 3")) {
+    if ((!strstr(out->str, "layout") && !strstr(out->str, "GL_EXT_separate_shader_objects")) ||
+        strstr(out->str, "#version 3")) {
         return;
     }
     GRegex *ext = g_regex_new("(?m)^[ \\t]*#[ \\t]*extension[ \\t]+GL_EXT_separate_shader_objects\\b[^\\n]*",
@@ -9367,6 +9369,9 @@ static bool gles_es2_call(CPUState *cpu, uint32_t slot, uint32_t argc,
         g_autofree char *fetched = gles_es2_fetch_glsl(hoisted ? hoisted : text);
 
         glsl = gles_es2_glsl(fetched);
+        if (strstr(glsl, "/*qemu_loc=") && !strstr(fetched, "/*qemu_loc=")) {
+            fprintf(stderr, "[gles] ES2 shader %u: layout(location) attributes bound at link\n", ga[0]);
+        }
 #if !defined(GLES_HOST_EAGL) && !defined(GLES_HOST_EGL_ES)
         GLint shader_type; glGetShaderiv(a[0], GL_SHADER_TYPE, &shader_type);
         if (shader_type == GL_VERTEX_SHADER) {
