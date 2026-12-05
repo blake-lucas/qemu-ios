@@ -68,6 +68,8 @@ OBJECT_DECLARE_SIMPLE_TYPE(IPodTouch1GMachineState, IPOD_TOUCH_1G_MACHINE)
 #define N45_GPIO_BUTTON_HOME_IRQ  0x2E
 /* M68: menu, volume up/down and the ring switch on pins 0-3 of the same pad
  * (the DT's buttons,m68: interrupts 0x28-0x2b), Hold where the N45 has it. */
+/* N45: the headphone jack's detect (the DT's audio0 function-hp_detect <gpio 0x1205 0x100>). */
+#define N45_GPIO_HP_DETECT        0x1205
 #define M68_GPIO_BUTTON_HOME      0x1600
 #define M68_GPIO_BUTTON_VOLUP     0x1601
 #define M68_GPIO_BUTTON_VOLDOWN   0x1602
@@ -100,6 +102,7 @@ typedef struct S5L8900Board {
     S5L8900I2SPort bb_i2s;           /* the baseband's voice port (base 0: none) */
     hwaddr i2s_ram_bases[2];         /* the other I2S windows: RAM, unmodeled (0: none) */
     bool piezo;                      /* /arm-io/timer/buzzer */
+    uint32_t hp_detect_gpio;         /* the codec's function-hp_detect pad, high with headphones in (0: none) */
     const char *touch;               /* the SPI2 peripheral: Zephyr2 or Zephyr1 */
     unsigned touch_atn_irq;          /* GPIO-IC line of the digitizer's ATN */
     int touch_cs_gpio;               /* its chip select pad (-1: none wired) */
@@ -201,6 +204,9 @@ typedef struct IPodTouch1GMachineState {
     bool kbd_cmd, kbd_shift;
 
     char *usb_tcp_addr;              /* host bridge (usbmuxd-qemu) host:port, empty = no link */
+    bool usb_attached;               /* "usb-attached": the cable, to the PMU and the OTG core */
+    bool headphones;                 /* N45: headphones in the jack ("headphones"): the host hears the codec */
+    struct synopsys_usb_state *usb_otg;
     QEMUTimer *pwroff_timer;         /* system_powerdown: the hold-and-slide gesture */
     int pwroff_phase, pwroff_step;
 

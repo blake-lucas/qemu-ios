@@ -344,23 +344,35 @@ static bool gles_native_level_depth(GLenum format)
 {
     return format==GL_DEPTH_COMPONENT || format==0x84F9 /* DEPTH_STENCIL_OES */;
 }
-/* The 2D texture bound natively (as an upload leaves it), or NULL for the default one. */
-static GLESEGLTexture *gles_native_level_texture(GLenum native_target, GLint level)
+static bool gles_native_face(GLenum target)
 {
-    if (native_target!=GL_TEXTURE_2D || level<0 || level>=GLES_EGL_LEVELS) return NULL;
-    GLint name=0; glGetIntegerv(GL_TEXTURE_BINDING_2D,&name);
-    return name ? gles_native_texture_from_native(name) : NULL;
+    return target>=GL_TEXTURE_CUBE_MAP_POSITIVE_X && target<=GL_TEXTURE_CUBE_MAP_NEGATIVE_Z;
+}
+/* The level an upload to native_target (2D, or a cube map's face) specifies in the texture bound natively (as an
+ * upload leaves it), or NULL: the default texture, another target, or no memory. *owner, if given, is the texture. */
+static GLESEGLLevel *gles_native_level_slot(GLenum native_target, GLint level, GLESEGLTexture **owner)
+{
+    bool face=gles_native_face(native_target);
+    if ((native_target!=GL_TEXTURE_2D && !face) || level<0 || level>=GLES_EGL_LEVELS) return NULL;
+    GLint name=0; glGetIntegerv(face ? GL_TEXTURE_BINDING_CUBE_MAP : GL_TEXTURE_BINDING_2D,&name);
+    GLESEGLTexture *texture=name ? gles_native_texture_from_native(name) : NULL;
+    if (owner) *owner=texture;
+    if (!texture) return NULL;
+    if (!face) return &texture->level[level];
+    if (!texture->faces) texture->faces=calloc(6*GLES_EGL_LEVELS,sizeof(*texture->faces));
+    return texture->faces ? &texture->faces[(native_target-GL_TEXTURE_CUBE_MAP_POSITIVE_X)*GLES_EGL_LEVELS+level]
+                          : NULL;
 }
 /* A level (re)specified: its size and format, and its bytes where a framebuffer can't read them. */
 static void gles_native_level_set(GLenum native_target, GLint level, GLenum internal, GLsizei w, GLsizei h,
                                   GLenum format, GLenum type, const void *pixels)
 {
-    GLESEGLTexture *texture=gles_native_level_texture(native_target,level);
-    if (!texture) return;
-    GLESEGLLevel *l=&texture->level[level];
+    GLESEGLTexture *texture=NULL;
+    GLESEGLLevel *l=gles_native_level_slot(native_target,level,&texture);
+    if (!l) return;
     free(l->shadow);
     *l=(GLESEGLLevel){ w, h, internal, format, type, false, NULL };
-    if (!level)
+    if (!level && native_target==GL_TEXTURE_2D)
         gles_native_max_level_level0(texture, native_target);
     if (!gles_native_level_readable(format,type) && !gles_native_level_depth(format) && w>0 && h>0 &&
         gles_native_level_bpp(format,type)) {
@@ -372,8 +384,7 @@ static void gles_native_level_set(GLenum native_target, GLint level, GLenum inte
 static void gles_native_level_update(GLenum native_target, GLint level, GLint x, GLint y, GLsizei w, GLsizei h,
                                      GLenum format, GLenum type, const void *pixels)
 {
-    GLESEGLTexture *texture=gles_native_level_texture(native_target,level);
-    GLESEGLLevel *l=texture ? &texture->level[level] : NULL;
+    GLESEGLLevel *l=gles_native_level_slot(native_target,level,NULL);
     if (!l || !l->shadow || !pixels || format!=l->format || type!=l->type || x<0 || y<0 || w<=0 || h<=0 ||
         (unsigned)x+w>l->width || (unsigned)y+h>l->height) return;
     size_t bpp=gles_native_level_bpp(format,type);
@@ -381,17 +392,21 @@ static void gles_native_level_update(GLenum native_target, GLint level, GLint x,
         memcpy((uint8_t *)l->shadow+((size_t)(y+row)*l->width+x)*bpp,(const uint8_t *)pixels+(size_t)row*w*bpp,
                (size_t)w*bpp);
 }
-/* glGenerateMipmap made the chain below level 0. */
+/* glGenerateMipmap made the chain below level 0 (of each face, for a cube map). */
 static void gles_native_levels_generated(GLenum native_target)
 {
-    GLESEGLTexture *texture=gles_native_level_texture(native_target,0);
-    if (!texture || !texture->level[0].width) return;
-    GLESEGLLevel base=texture->level[0];
-    unsigned w=base.width, h=base.height;
-    for (unsigned level=1;level<GLES_EGL_LEVELS && (w>1 || h>1);level++) {
-        w=w>1 ? w/2 : 1; h=h>1 ? h/2 : 1;
-        free(texture->level[level].shadow);
-        texture->level[level]=(GLESEGLLevel){ w, h, base.internal, base.format, base.type, true, NULL };
+    bool cube=native_target==GL_TEXTURE_CUBE_MAP;
+    for (unsigned face=0;face<(cube ? 6u : 1u);face++) {
+        GLenum image=cube ? GL_TEXTURE_CUBE_MAP_POSITIVE_X+face : native_target;
+        GLESEGLLevel *base=gles_native_level_slot(image,0,NULL);
+        if (!base || !base->width) continue;
+        unsigned w=base->width, h=base->height;
+        for (unsigned level=1;level<GLES_EGL_LEVELS && (w>1 || h>1);level++) {
+            GLESEGLLevel *l=gles_native_level_slot(image,level,NULL);
+            w=w>1 ? w/2 : 1; h=h>1 ? h/2 : 1;
+            free(l->shadow);
+            *l=(GLESEGLLevel){ w, h, base->internal, base->format, base->type, true, NULL };
+        }
     }
 }
 static void gles_native_tex_image(GLenum target, GLint level, GLint internal, GLsizei w, GLsizei h,
