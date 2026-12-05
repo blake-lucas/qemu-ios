@@ -7,7 +7,7 @@
  * Mutation: call the work function in place in a6_ae2_hold (async branch) or in the start branch of
  * a6_ae2_control_write; the "nothing in place" assertions below must fail.
  *
- * SLICE hw/arm/s5l8950.c fn a6_ae2_hold_work a6_ae2_start_work a6_ae2_hold a6_unmap_ae2_firmware a6_map_ae2_firmware
+ * SLICE hw/arm/s5l8950.c fn a6_ae2_hold_cpu a6_ae2_hold_work a6_ae2_start_work a6_ae2_hold a6_unmap_ae2_firmware a6_map_ae2_firmware
  * SLICE hw/arm/s5l8950.c fn a6_ae2_control_write
  */
 #include <assert.h>
@@ -45,6 +45,7 @@ typedef struct {
     MemoryRegion ae2_mem, ae2_low_ram, ram;
     bool ae2_fw_mapped, ae2_wfi_seen;
     uint32_t ae2_pending, ae2_irq_enable, ae2_fiq_enable, ae2_host_pending;
+    unsigned ae2_work_queued;
 } S5L8950State;
 typedef union {
     uint64_t host_int;
@@ -105,7 +106,7 @@ static void a6_ae2_irq_update(S5L8950State *s)
 static void a6_irq(S5L8950State *s, int n, int level)
 {
 }
-/* the WFI tick restarts at a start: from the write and again from the work */
+/* the WFI tick restarts at a start */
 static unsigned unparks;
 static void a6_ae2_wfi_unpark(S5L8950State *s)
 {
@@ -119,14 +120,16 @@ int main(void)
     /* Start: remap now, reset on the core's thread, PC passed in */
     s.ae2_regs[2] = 0x80b88000;
     a6_ae2_control_write(&s, 4, 3, 4);
-    assert(s.ae2_fw_mapped && !resets && ae2.pc == 0x1234 && queued == 1);
+    assert(s.ae2_fw_mapped && !resets && ae2.pc == 0x1234 && queued == 1 && s.ae2_work_queued == 1);
     drain();
-    assert(resets == 1 && ae2.pc == 0 && ae2.power_state == PSCI_ON && !ae2.halted && unparks == 2);
+    assert(!s.ae2_work_queued);
+    assert(resets == 1 && ae2.pc == 0 && ae2.power_state == PSCI_ON && !ae2.halted && unparks == 1);
     /* Hold: the core is untouched until its thread runs the work; the device state is the caller's */
     s.ae2_pending = 5;
     a6_ae2_control_write(&s, 4, 0, 4);
-    assert(resets == 1 && ae2.power_state == PSCI_ON && !ae2.halted && !s.ae2_pending);
+    assert(resets == 1 && ae2.power_state == PSCI_ON && !ae2.halted && !s.ae2_pending && s.ae2_work_queued == 1);
     drain();
+    assert(!s.ae2_work_queued);
     assert(resets == 2 && ae2.power_state == PSCI_OFF && ae2.halted);
     /* Hold then start with nothing run between: FIFO, the start wins */
     a6_ae2_control_write(&s, 4, 0, 4);
@@ -135,6 +138,6 @@ int main(void)
     assert(resets == 4 && ae2.power_state == PSCI_ON && !ae2.halted && ae2.pc == 0);
     /* The system reset holds in place */
     a6_ae2_hold(&s, false);
-    assert(resets == 5 && ae2.power_state == PSCI_OFF && ae2.halted && queued == ran);
+    assert(resets == 5 && ae2.power_state == PSCI_OFF && ae2.halted && queued == ran && !s.ae2_work_queued);
     puts("PASS: AE2 hold and start from the AP are queued work in order; the system reset holds in place");
 }

@@ -241,6 +241,7 @@ struct S5L8950State {
     bool ae2_wfi_seen;
     QEMUTimer *ae2_wfi_timer;
     bool ae2_wfi_parked;   /* the tick is off: AE2 sits in WFI with its idle event sent (a6_ae2_wfi_tick) */
+    unsigned ae2_work_queued;   /* holds and starts queued on AE2's thread, not run yet (none at a save: vm_stop drains) */
     uint32_t ae2_regs[0x2000 / 4];
     DeviceState *gpio;
     DeviceState *pmu;
@@ -1159,6 +1160,12 @@ static void a6_ae2_wfi_tick(void *opaque)
 {
     S5L8950State *s = opaque;
     CPUState *cpu = CPU(s->ae2_cpu);
+    if (s->ae2_work_queued) {
+        /* A hold or start is on its way: the core still shows what it was (an idle WFI after a hold, which would
+         * raise the event the hold just lowered). Look again once the work has run. */
+        timer_mod(s->ae2_wfi_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 1000000);
+        return;
+    }
     bool idle = s->ae2_cpu->power_state == PSCI_ON && cpu->halted &&
                 s->ae2_cpu->env.halt_reason == HALT_WFI;
     if (idle && !(s->ae2_pending & 0x10)) {
@@ -1208,15 +1215,24 @@ static uint64_t a6_ae2_control_read(void *opaque, hwaddr offset, unsigned size)
     return value;
 }
 
-static void a6_ae2_hold_work(CPUState *cs, run_on_cpu_data data)
+static void a6_ae2_hold_cpu(CPUState *cs)
 {
     cpu_reset(cs);
     ARM_CPU(cs)->power_state = PSCI_OFF;
     cs->halted = 1;
 }
 
+static void a6_ae2_hold_work(CPUState *cs, run_on_cpu_data data)
+{
+    S5L8950State *s = data.host_ptr;
+
+    a6_ae2_hold_cpu(cs);
+    s->ae2_work_queued--;
+}
+
 static void a6_ae2_start_work(CPUState *cs, run_on_cpu_data data)
 {
+    S5L8950State *s = data.host_ptr;
     ARMCPU *cpu = ARM_CPU(cs);
 
     cpu_reset(cs);
@@ -1224,8 +1240,7 @@ static void a6_ae2_start_work(CPUState *cs, run_on_cpu_data data)
     cpu->power_state = PSCI_ON;
     cpu->env.halt_reason = NOT_HALTED;
     cs->halted = 0;
-    /* Again here (work runs under the BQL): a WFI tick between the write and this work saw AE2 still off and parked. */
-    a6_ae2_wfi_unpark(data.host_ptr);
+    s->ae2_work_queued--;
 }
 
 /* async: from a guest write, the CPU is reset on its own thread (see a6_iop_stop_work); the system reset
@@ -1235,9 +1250,10 @@ static void a6_ae2_hold(S5L8950State *s, bool async)
     CPUState *cpu = CPU(s->ae2_cpu);
 
     if (async) {
-        async_run_on_cpu(cpu, a6_ae2_hold_work, RUN_ON_CPU_NULL);
+        s->ae2_work_queued++;
+        async_run_on_cpu(cpu, a6_ae2_hold_work, RUN_ON_CPU_HOST_PTR(s));
     } else {
-        a6_ae2_hold_work(cpu, RUN_ON_CPU_NULL);
+        a6_ae2_hold_cpu(cpu);
     }
     s->ae2_pending = 0;
     s->ae2_irq_enable = 0;
@@ -1305,6 +1321,7 @@ static void a6_ae2_control_write(void *opaque, hwaddr offset, uint64_t value,
         }
         a6_map_ae2_firmware(s, entry);
         s->ae2_wfi_seen = false;
+        s->ae2_work_queued++;
         async_run_on_cpu(CPU(s->ae2_cpu), a6_ae2_start_work, RUN_ON_CPU_HOST_PTR(s));
         a6_ae2_wfi_unpark(s);
     }
