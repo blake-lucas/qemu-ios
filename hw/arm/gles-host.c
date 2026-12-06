@@ -301,6 +301,18 @@ static inline bool gles_array_range(uint64_t ptr, uint64_t stride, uint64_t esz,
 }
 
 /*
+ * Whether an ES 1.1 client array has guest memory behind elements [first, ...). GL reads element i at
+ * pointer + i * stride, and GTA Chinatown Wars draws its whole city with a NULL vertex pointer and
+ * first = address / stride, which the MBX driver honors (issue 31). So a NULL pointer with first past 0 is read when
+ * the draw's position array is NULL-based too (null_base); otherwise it stays "no array", as an enabled array an app
+ * never pointed anywhere always was. Only draws that used to be dropped for lack of positions read more.
+ */
+static inline bool gles_array_sourced(uint32_t ptr, bool vbo, uint32_t first, bool null_base)
+{
+    return vbo || ptr || (first && null_base);
+}
+
+/*
  * Texture units modeled. ES 1.1 requires at least 2 and the MBX has exactly 2;
  * 8 costs four pointers apiece and means a guest that asks for more than the
  * hardware had still gets coherent state rather than a silently dropped array.
@@ -2251,7 +2263,7 @@ static const uint8_t *gles_array_bytes(CPUState *cpu, GLESArray *a, uint32_t fir
     /* A zero `ptr` is a legitimate offset into a bound buffer -- offset 0 is
      * where geometry usually starts -- so the null-pointer guard only applies
      * to the guest-VA case. */
-    if (!a->enabled || (!a->ptr && !a->vbo) || !count) {
+    if (!a->enabled || !gles_array_sourced(a->ptr, a->vbo, first, !gh.vertex.ptr && !gh.vertex.vbo) || !count) {
         return NULL;
     }
     esz = gles_type_size(a->type) * a->size;
@@ -2480,8 +2492,10 @@ static void gles_draw_sized_points(CPUState *cpu, uint32_t first,
     GLfloat saved = 1.0f;
     uint32_t i;
 
-    if ((!a->ptr && !a->vbo) || (a->type != GL_FLOAT && a->type != 0x140C)) {
-        if (a->ptr || a->vbo) gles_refuse("pointsize:type:0x%x", a->type);
+    bool sourced = gles_array_sourced(a->ptr, a->vbo, first, !gh.vertex.ptr && !gh.vertex.vbo);
+
+    if (!sourced || (a->type != GL_FLOAT && a->type != 0x140C)) {
+        if (sourced) gles_refuse("pointsize:type:0x%x", a->type);
         glDrawArrays(GL_POINTS, 0, count);
         return;
     }
