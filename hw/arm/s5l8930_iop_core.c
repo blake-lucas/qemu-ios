@@ -219,6 +219,46 @@ qemu_irq s5l8930_iop_core_irq(DeviceState *dev, int irq)
     return qdev_get_gpio_in(s->vic[irq / 32], irq % 32);
 }
 
+/*
+ * Run and stop reset the core on its own thread, once it has left cpu_exec: a reset from the caller's
+ * thread races a TB the core is still running, which stores the registers it holds over the reset
+ * values. The work queue is FIFO, so a run queued after a stop runs after it.
+ */
+/*
+ * cpu_reset, keeping the IRQ and FIQ lines as the devices drive them: a reset clears the core's record of them
+ * (irq_line_state, interrupt_request), but not the wires. Queued after the write that starts the core, the reset can
+ * run after a device has raised a line (the core's VIC), and that interrupt would be lost until the
+ * line next changed.
+ */
+static void iop_core_reset_keep_lines(CPUState *cs)
+{
+    ARMCPU *cpu = ARM_CPU(cs);
+    uint32_t lines = cpu->env.irq_line_state & (CPU_INTERRUPT_HARD | CPU_INTERRUPT_FIQ);
+
+    cpu_reset(cs);
+    cpu->env.irq_line_state |= lines;
+    if (lines) {
+        cpu_interrupt(cs, lines);
+    }
+}
+
+static void iop_core_start_work(CPUState *cs, run_on_cpu_data data)
+{
+    ARMCPU *cpu = ARM_CPU(cs);
+
+    iop_core_reset_keep_lines(cs);
+    /* Powered on, as CTRL=1 does: a core left PSCI_OFF (start-powered-off) reads as having no work, so a
+     * halt (the idle loop below) would never end however many interrupts were pending. */
+    cpu->power_state = PSCI_ON;
+    cpu->env.halt_reason = NOT_HALTED;
+    cs->halted = 0;
+}
+
+static void iop_core_stop_work(CPUState *cs, run_on_cpu_data data)
+{
+    cpu_reset(cs);              /* start-powered-off: halted again */
+}
+
 void s5l8930_iop_core_run(DeviceState *dev, uint32_t fw_base, uint32_t fw_size)
 {
     S5L8930IOPCoreState *s = S5L8930_IOP_CORE(dev);
@@ -244,13 +284,7 @@ void s5l8930_iop_core_run(DeviceState *dev, uint32_t fw_base, uint32_t fw_size)
     s->fw_size = fw_size;
     s->idle_scanned = false;
     qemu_log_mask(LOG_UNIMP, "iop-core: run firmware 0x%08x+0x%x\n", fw_base, fw_size);
-    cpu_reset(cs);
-    /* Powered on, as CTRL=1 does: a core left PSCI_OFF (start-powered-off) reads as having no work, so a
-     * halt (the idle loop below) would never end however many interrupts were pending. */
-    s->cpu->power_state = PSCI_ON;
-    s->cpu->env.halt_reason = NOT_HALTED;
-    cs->halted = 0;
-    qemu_cpu_kick(cs);
+    async_run_on_cpu(cs, iop_core_start_work, RUN_ON_CPU_NULL);
 }
 
 void s5l8930_iop_core_stop(DeviceState *dev)
@@ -258,7 +292,7 @@ void s5l8930_iop_core_stop(DeviceState *dev)
     S5L8930IOPCoreState *s = S5L8930_IOP_CORE(dev);
     CPUState *cs = CPU(s->cpu);
 
-    cpu_reset(cs);              /* start-powered-off: halted again */
+    async_run_on_cpu(cs, iop_core_stop_work, RUN_ON_CPU_NULL);
     qemu_log_mask(LOG_UNIMP, "iop-core: stopped\n");
 }
 
