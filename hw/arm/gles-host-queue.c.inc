@@ -389,11 +389,11 @@ static bool glq_want(GlqPrefetch *p, uint32_t va, uint32_t len)
 }
 
 /* An ES 1.1 array as gles_bind_array reads it for elements [first, first + count). */
-static bool glq_want_array(GlqPrefetch *p, const GlqArray *a, uint32_t first, uint32_t count)
+static bool glq_want_array(GlqPrefetch *p, const GlqArray *a, uint32_t first, uint32_t count, bool null_base)
 {
     uint32_t esz = gles_type_size(a->type) * a->size, stride;
 
-    if (!a->enabled || a->vbo || (!a->ptr && !first) || !count || !esz) {   /* see gles_array_sourced */
+    if (!a->enabled || a->vbo || !gles_array_sourced(a->ptr, false, first, null_base) || !count || !esz) {
         return true;
     }
     stride = a->stride ? a->stride : esz;
@@ -405,23 +405,26 @@ static bool glq_want_draw(GlqPrefetch *p, const GlqMirror *m, uint32_t mode, uin
 {
     if (m->program) {                   /* gles_es2_bind_attr */
         for (unsigned i = 0; i < GLES_MAX_ATTRIBS; i++) {
-            if (!glq_want_array(p, &m->attr[i], first, count)) {
+            if (!glq_want_array(p, &m->attr[i], first, count, false)) {
                 return false;
             }
         }
         return true;
     }
-    if (!glq_want_array(p, &m->vertex, first, count) ||
-        !glq_want_array(p, &m->color, first, count) ||
-        !glq_want_array(p, &m->normal, first, count)) {
+    bool null_base = !m->vertex.ptr && !m->vertex.vbo;   /* see gles_array_sourced */
+
+    if (!glq_want_array(p, &m->vertex, first, count, null_base) ||
+        !glq_want_array(p, &m->color, first, count, null_base) ||
+        !glq_want_array(p, &m->normal, first, count, null_base)) {
         return false;
     }
     for (unsigned i = 0; i < GLES_MAX_TEXUNITS; i++) {
-        if (!glq_want_array(p, &m->texcoord[i], first, count)) {
+        if (!glq_want_array(p, &m->texcoord[i], first, count, null_base)) {
             return false;
         }
     }
-    if (mode == GL_POINTS && m->pointsize.enabled && !m->pointsize.vbo && m->pointsize.ptr) {
+    if (mode == GL_POINTS && m->pointsize.enabled && !m->pointsize.vbo &&
+        gles_array_sourced(m->pointsize.ptr, false, first, null_base)) {
         uint32_t stride = m->pointsize.stride ? m->pointsize.stride : 4;   /* gles_draw_sized_points */
 
         return glq_want(p, m->pointsize.ptr + stride * first, stride * count);
