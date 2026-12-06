@@ -47,9 +47,7 @@ static int in_amfid(void) {
     return p && !strcmp(p, "amfid");
 }
 
-static unsigned le32(const unsigned char *p) {
-    return (unsigned)p[0] | p[1] << 8 | p[2] << 16 | (unsigned)p[3] << 24;
-}
+// le32 is appsync.c's (included after it).
 
 // ---- rebinding the main executable's own imports (no interposition without insertion) ----------------------
 static int as_rebind(const char *symbol, const void *replacement) {
@@ -229,15 +227,26 @@ static void as_rehash_bundle(CFStringRef path) {
 }
 
 // ---- amfid: the code directory hash of a file libmis refused --------------------------------------------------
-struct as_best { unsigned rank; unsigned char hash[20]; };
+// The hash the kernel checks amfid's answer against: 14G61's AMFI takes the primary code directory's (slot 0, digested
+// by its own hash type, the first 20 bytes), not a stronger alternate's (0x1000-0x1004). Answered with the SHA-256
+// alternate's, an app signed with both, as ldid and newer Xcode sign one (Tiny Wings 2.3, hand-signed IPAs), was
+// refused at launch: "Possible race detected. Rejecting." (upstream bf77e49fcd found the same).
+struct as_best { int found; unsigned char hash[20]; };
 
-static void as_rank_directory(unsigned char *cd, unsigned cd_len, void *ctx) {
-    struct as_best *best = ctx;
-    unsigned type = cd[37], rank = type == 2 ? 3 : type == 3 ? 2 : type == 1 ? 1 : 0;
-    unsigned char digest[32];
-    if (rank <= best->rank || !as_digest(type, cd, cd_len, digest)) return;
-    best->rank = rank;
-    memcpy(best->hash, digest, 20);
+static int as_primary_directory(unsigned char *b, unsigned len, struct as_best *best) {
+    if (len < 12 || be32(b) != 0xfade0cc0) return 0;
+    unsigned count = be32(b + 8);
+    for (unsigned i = 0; i < count && 12 + 8 * (i + 1) <= len; i++) {
+        unsigned type = be32(b + 12 + 8 * i), o = be32(b + 16 + 8 * i);
+        if (type != 0) continue;
+        if (o > len - 44 || be32(b + o) != 0xfade0c02) return 0;
+        unsigned cd_len = be32(b + o + 4);
+        unsigned char digest[32];
+        if (cd_len < 44 || cd_len > len - o || as_digest(b[o + 37], b + o, cd_len, digest) < 20) return 0;
+        memcpy(best->hash, digest, 20);
+        return best->found = 1;
+    }
+    return 0;
 }
 
 static int as_cdhash(CFStringRef path, CFDictionaryRef options, unsigned char out[20]) {
@@ -256,11 +265,11 @@ static int as_cdhash(CFStringRef path, CFDictionaryRef options, unsigned char ou
     unsigned off = 0, size = 0;
     if (as_signature(fd, base, &off, &size)) {
         unsigned char *b = malloc(size);
-        if (b && pread(fd, b, size, base + off) == (long)size) as_each_directory(b, size, as_rank_directory, &best);
+        if (b && pread(fd, b, size, base + off) == (long)size) as_primary_directory(b, size, &best);
         free(b);
     }
     close(fd);
-    if (!best.rank) return 0;
+    if (!best.found) return 0;
     memcpy(out, best.hash, 20);
     return 1;
 }
