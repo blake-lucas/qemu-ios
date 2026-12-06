@@ -1,0 +1,20 @@
+diff --git a/src/bootp.c b/src/bootp.c
+index ed38dd5d..ebb960c9 100644
+--- a/src/bootp.c
++++ b/src/bootp.c
+@@ -275,7 +275,14 @@ static void bootp_reply(Slirp *slirp,
+         memcpy(q, &slirp->vnetwork_mask, 4);
+         q += 4;
+ 
+-        if (!slirp->restricted) {
++        /*
++         * The router and DNS server even while restricted: slirp_set_restricted
++         * lifts the restriction in place, and a guest leased without them (for
++         * 24 hours) would keep apps that don't use a proxy off the network after
++         * it is lifted. Restricted, connections through the router are refused
++         * at once and DNS gets an immediate NXDOMAIN.
++         */
++        {
+             *q++ = RFC1533_GATEWAY;
+             *q++ = 4;
+             memcpy(q, &saddr.sin_addr, 4);
