@@ -393,7 +393,7 @@ static bool glq_want_array(GlqPrefetch *p, const GlqArray *a, uint32_t first, ui
 {
     uint32_t esz = gles_type_size(a->type) * a->size, stride;
 
-    if (!a->enabled || a->vbo || !a->ptr || !count || !esz) {
+    if (!a->enabled || a->vbo || (!a->ptr && !first) || !count || !esz) {   /* see gles_array_sourced */
         return true;
     }
     stride = a->stride ? a->stride : esz;

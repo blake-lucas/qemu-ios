@@ -301,6 +301,16 @@ static inline bool gles_array_range(uint64_t ptr, uint64_t stride, uint64_t esz,
 }
 
 /*
+ * Whether a client array has guest memory behind elements [first, ...): GL reads element i at pointer + i * stride,
+ * so a NULL pointer means "no array" only while first is 0. GTA Chinatown Wars draws its whole city with NULL
+ * vertex pointers and first = address / stride, which the MBX driver honors (issue 31).
+ */
+static inline bool gles_array_sourced(uint32_t ptr, const void *vbo, uint32_t first)
+{
+    return vbo || ptr || first;
+}
+
+/*
  * Texture units modeled. ES 1.1 requires at least 2 and the MBX has exactly 2;
  * 8 costs four pointers apiece and means a guest that asks for more than the
  * hardware had still gets coherent state rather than a silently dropped array.
@@ -2251,7 +2261,7 @@ static const uint8_t *gles_array_bytes(CPUState *cpu, GLESArray *a, uint32_t fir
     /* A zero `ptr` is a legitimate offset into a bound buffer -- offset 0 is
      * where geometry usually starts -- so the null-pointer guard only applies
      * to the guest-VA case. */
-    if (!a->enabled || (!a->ptr && !a->vbo) || !count) {
+    if (!a->enabled || !gles_array_sourced(a->ptr, a->vbo, first) || !count) {
         return NULL;
     }
     esz = gles_type_size(a->type) * a->size;
@@ -2480,8 +2490,8 @@ static void gles_draw_sized_points(CPUState *cpu, uint32_t first,
     GLfloat saved = 1.0f;
     uint32_t i;
 
-    if ((!a->ptr && !a->vbo) || (a->type != GL_FLOAT && a->type != 0x140C)) {
-        if (a->ptr || a->vbo) gles_refuse("pointsize:type:0x%x", a->type);
+    if (!gles_array_sourced(a->ptr, a->vbo, first) || (a->type != GL_FLOAT && a->type != 0x140C)) {
+        if (gles_array_sourced(a->ptr, a->vbo, first)) gles_refuse("pointsize:type:0x%x", a->type);
         glDrawArrays(GL_POINTS, 0, count);
         return;
     }
@@ -8268,7 +8278,7 @@ static bool gles_es2_bind_attr(CPUState *cpu, unsigned i, uint32_t first,
     const uint8_t *base;
     GLenum type = a->type;
 
-    if (!a->enabled || (!a->ptr && !a->vbo) || !count) {
+    if (!a->enabled || !gles_array_sourced(a->ptr, a->vbo, first) || !count) {
         return false;
     }
     if (!esz) {
