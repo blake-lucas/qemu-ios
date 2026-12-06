@@ -10,7 +10,7 @@ the next reader; nothing keys on them.
 |---|---|---|---|
 | N88 iPhone 3GS | GPS receiver inside the X-Gold baseband; the DT has no `gps` node | `CLGpsController82`: AT `+XL...` commands on the modem's `cl1` DLCI (DLCI 7 on 4.2.1 and 6.1.6); the modem computes the fix and reports it as `+XLSR:` | yes: `hw/misc/ios_baseband_gps.c` |
 | N41/N42 iPhone 5 | GPS receiver inside the Qualcomm MDM9615 | Native Maverick PDS service over QMUX/H5; shared fix exposed as `gps-fix` | yes: shared receiver with native PDS position reports |
-| N90 iPhone 4 | Broadcom BCM4750 on `uart4` (DT `gps,bcm4750`, `function-gps_reset` GPIO 0x306, `function-gps_standby` 0x307; kext AppleEmbeddedGPS / AppleBCM4750) | `CLGpsController90`: Broadcom's GLL host library linked into locationd (`/dev/tty.gps`), plus control-plane assistance over the modem (`+XLGCPL`, `+XLRMT`) | no (below) |
+| N90 iPhone 4 | Broadcom BCM4750 on `uart4` (DT `gps,bcm4750`, `function-gps_reset` GPIO 0x306, `function-gps_standby` 0x307; kext AppleEmbeddedGPS / AppleBCM4750) | `CLGpsController90`: Broadcom's GLL host library linked into locationd (`/dev/tty.gps`), plus control-plane assistance over the modem (`+XLGCPL`, `+XLRMT`) | no (below); located by Wi-Fi instead |
 | K48 iPad | The DT carries the same `gps,bcm4750` node for the 3G model; the Wi-Fi iPad this machine is has no chip | as the N90 (`handleK48CountInRequest`) | no |
 | M68 iPhone, N45/N72/N18/N81 iPods | none | Wi-Fi (and on the iPhone cell) lookups against Skyhook and Apple's location service | no |
 
@@ -57,6 +57,25 @@ session runs and reports nothing, as a receiver indoors. The status JSON the app
 Checked: on n88ap-8C148a CoreLocation in the guest (contrib/it-location's probe) reports the set position, speed and
 course, and Maps' Locate Me puts the blue dot at Apple Park; test-ios-baseband's GPS section reads the reports back as
 locationd does.
+
+## Whether the guest is asking (`gps-session`)
+
+A host with its own position source (Android's Live GPS) runs it only while iOS wants fixes. The read-only
+`gps-session` property (and the status JSON's `gps-session`) is true while a +XLSR session runs on the 3GS
+(`at+xlsr=` until `at+xlsrstop` or a baseband reset) and, on the iPhone 5, while PDS automatic tracking is enabled, not
+forced off, with a client subscribed to position reports (the test `mdm_qmi_events` applies before sending one).
+It is derived from that state on every read, so it holds after a state load or a modem reset without a flag of its
+own. The host API reads it with `qemu_ios_ui_gps_session()` (1, 0, -1 without a receiver, -2 before the first
+refresh) and sets the fix with `qemu_ios_ui_gps_fix()`, which leaves the Carrier panel's `error` alone (API 2.6).
+
+## Wi-Fi location (every board with Wi-Fi)
+
+The guest tools point locationd's `AppleLocationServer` at the app's network proxy (`contrib/it-prefs`), which
+answers it with the app's position in every network mode (LightTouch `Portable/network`, as Light Touch for Mac's
+`WebProxyAdapters.location`). iOS 6.1.3 on the N90 asks about the access point it sees (and, separately, its serving
+cell, left unanswered) and keeps one position per BSSID, so the app gives the board a new BSSID
+(`qemu_ios_ui_wifi_bssid`, machine `wifi-bssid`) when the position moves; iOS sees it at its next Wi-Fi scan.
+Checked on n90ap-10B329: Compass shows the answered position at start.
 
 ## The iPhone 4: why not
 

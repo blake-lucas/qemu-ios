@@ -433,7 +433,9 @@ static void modem_refresh_bh(void *opaque)
     static const char *const strs[] = {
         "carrier", "mcc-mnc", "call-state", "last-dialed", "last-mo-sms", "gps-fix", "sim-lock",
     };
-    static const char *const bools[] = { "registered", "sim-present", "emergency-call", "attached", "gps" };
+    static const char *const bools[] = {
+        "registered", "sim-present", "emergency-call", "attached", "gps", "gps-session",
+    };
     static const char *const ints[] = { "signal-dbm", "mo-sms-count", "power-offs" };
     Object *modem = modem_object();
     QDict *d = qdict_new();
@@ -481,6 +483,91 @@ char *qemu_ios_ui_modem_status(void)
 void qemu_ios_ui_modem_free(char *status)
 {
     g_free(status);
+}
+
+/*
+ * The GPS receiver's fix and whether the guest is asking for one. Kept apart from modem_set: a stream of
+ * fixes (a phone's own GPS, once a second) would otherwise replace the refusal of a call or a text before
+ * the Carrier panel reads it.
+ */
+static int gps_session = -2;                     /* the last refresh: -1 no receiver, 0, 1; -2 none yet */
+static bool gps_session_queued;
+
+static void gps_fix_bh(void *opaque)
+{
+    char *fix = opaque;
+    Object *modem = modem_object();
+    Error *err = NULL;
+
+    if (modem) {
+        object_property_set_str(modem, "gps-fix", fix, &err);
+    }
+    if (err) {
+        /* Not the fix, nor the error that quotes it: with a phone's GPS it is where the user is, and logs get
+         * exported. */
+        fprintf(stderr, "[gps] the receiver refused a fix\n");
+        error_free(err);
+    }
+    g_free(fix);
+}
+
+bool qemu_ios_ui_gps_fix(const char *fix)
+{
+    Object *modem;
+
+    if (!fix || !qemu_ios_ui_ready() || !(modem = modem_object()) ||
+        !object_property_find(modem, "gps-fix")) {
+        return false;
+    }
+    aio_bh_schedule_oneshot(qemu_get_aio_context(), gps_fix_bh, g_strdup(fix));
+    return true;
+}
+
+static void wifi_bssid_bh(void *opaque)
+{
+    char *bssid = opaque;
+    Error *err = NULL;
+
+    object_property_set_str(OBJECT(qdev_get_machine()), "wifi-bssid", bssid, &err);
+    if (err) {
+        fprintf(stderr, "[wifi] bssid \"%s\" refused: %s\n", bssid, error_get_pretty(err));
+        error_free(err);
+    }
+    g_free(bssid);
+}
+
+bool qemu_ios_ui_wifi_bssid(const char *bssid)
+{
+    if (!bssid || !qemu_ios_ui_ready() ||
+        !object_property_find(OBJECT(qdev_get_machine()), "wifi-bssid")) {
+        return false;
+    }
+    aio_bh_schedule_oneshot(qemu_get_aio_context(), wifi_bssid_bh, g_strdup(bssid));
+    return true;
+}
+
+static void gps_session_bh(void *opaque)
+{
+    Object *modem = modem_object();
+    int session = -1;
+
+    if (modem && object_property_find(modem, "gps-session") &&
+        object_property_get_bool(modem, "gps", NULL)) {
+        session = object_property_get_bool(modem, "gps-session", NULL);
+    }
+    qatomic_set(&gps_session, session);
+    qatomic_set(&gps_session_queued, false);
+}
+
+int qemu_ios_ui_gps_session(void)
+{
+    if (!qemu_ios_ui_ready() || !modem_object()) {
+        return -1;
+    }
+    if (!qatomic_xchg(&gps_session_queued, true)) {
+        aio_bh_schedule_oneshot(qemu_get_aio_context(), gps_session_bh, NULL);
+    }
+    return qatomic_read(&gps_session);
 }
 
 static void paste_bh(void *opaque)
