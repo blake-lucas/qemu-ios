@@ -964,6 +964,8 @@ static void n45_machine_init(MachineState *machine)
                                          N45_UART3_BASE, N45_UART4_BASE };
         dev = qdev_new("exynos4210.uart");
         qdev_prop_set_bit(dev, "s5l8720-irq", true);
+        /* Its serial driver acknowledges before it reads: see exynos4210_uart_receive. */
+        qdev_prop_set_bit(dev, "rx-latch", true);
         /* The M68's UART3: the CSR BlueCore that BTServer's BlueTool brings up (the N45 has no Bluetooth). */
         qdev_prop_set_chr(dev, "chardev", i == 1 && modem ? modem :
                           i == 3 && s->board == &m68_board ? it_bt_csr_chardev(serial_hd(3)) : serial_hd(i));
