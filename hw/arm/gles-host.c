@@ -5656,13 +5656,16 @@ static float gles_f(uint32_t bits)
 /* A guest buffer big enough to matter is a few MB of geometry; anything past
  * this is a corrupt size, and g_malloc aborts QEMU rather than failing. */
 #define GLES_MAX_BUFFER_BYTES ((size_t)64 * 1024 * 1024)
+/* What a buffer object costs before its data (the GLESBuffer and its table slot, roughly), charged to the budget:
+ * a bind of any name creates one, so the names alone would otherwise grow the host without bound. */
+#define GLES_BUFFER_OBJECT_BYTES 128
 
 static void gles_buffer_destroy(gpointer p)
 {
     GLESBuffer *b = p;
 
     if (b && !--b->refs) {
-        gles_buffer_bytes -= b->size;
+        gles_buffer_bytes -= b->size + GLES_BUFFER_OBJECT_BYTES;
         g_free(b->data);
         g_free(b);
     }
@@ -5695,6 +5698,11 @@ static GLESBuffer *gles_buffer_intern(uint32_t name)
     }
     b = g_hash_table_lookup(gh.buffers, GUINT_TO_POINTER(name));
     if (!b) {
+        if (!gles_budget_ok(0, GLES_BUFFER_OBJECT_BYTES)) {
+            gles_refuse("cap:buffers");
+            return NULL;                /* bound as 0, as GL_OUT_OF_MEMORY leaves it */
+        }
+        gles_buffer_bytes += GLES_BUFFER_OBJECT_BYTES;
         b = g_new0(GLESBuffer, 1);
         b->name = name;
         b->refs = 1;
@@ -6933,16 +6941,34 @@ static bool gles_dirty_batch(void)
     return on;
 }
 
+/* The RAM offsets [*lo, *hi) of the block holding RAM offset `ram`: blocks can lie back to back in the offsets. */
+static void gles_ram_block_range(ram_addr_t ram, ram_addr_t *lo, ram_addr_t *hi)
+{
+    ram_addr_t offset;
+
+    WITH_RCU_READ_LOCK_GUARD() {
+        RAMBlock *rb = qemu_ram_block_from_host(qemu_map_ram_ptr(NULL, ram), false, &offset);
+        *lo = qemu_ram_get_offset(rb);
+        *hi = *lo + qemu_ram_get_used_length(rb);
+    }
+}
+
 /* Whether any of `s`'s pages was written since its texture was uploaded. */
 static bool gles_surface_changed(GLESSurface *s)
 {
     bool changed = !s->npages;
     g_autofree ram_addr_t *start = NULL, *len = NULL;  /* the runs cleared, re-armed in one walk below */
     unsigned ncleared = 0;
+    ram_addr_t blk_lo = 1, blk_hi = 0;  /* the last block looked up: a surface's runs are nearly always in DRAM */
 
     for (unsigned i = 0, j; i < s->npages; i = j) {
-        /* one bitmap scan per physically contiguous run */
-        for (j = i + 1; j < s->npages && s->pages[j] == s->pages[j - 1] + TARGET_PAGE_SIZE; j++) {
+        /* one bitmap scan per physically contiguous run, inside one RAM block: a clear may not cross one (the
+         * guest can map DRAM's last page and the next block's first at consecutive addresses) */
+        if (s->pages[i] < blk_lo || s->pages[i] >= blk_hi) {
+            gles_ram_block_range(s->pages[i], &blk_lo, &blk_hi);
+        }
+        for (j = i + 1; j < s->npages && s->pages[j] == s->pages[j - 1] + TARGET_PAGE_SIZE && s->pages[j] < blk_hi;
+             j++) {
         }
         bool any = false;
 
@@ -7863,6 +7889,59 @@ static char *gles_es2_string(CPUState *cpu, uint32_t ptr, int32_t len)
 
 #include "gles-framebuffer-fetch.h"
 static GLuint gles_glsl_host(uint32_t guest);
+/* Bind attribute locations preserved by gles_glsl_layout_locations() from GLSL ES
+ * EXT_separate_shader_objects layout(location = N) qualifiers, which desktop
+ * GLSL 1.20, ANGLE and Mesa's ES compiler reject. Per the extension spec,
+ * layout(location) overrides any prior glBindAttribLocation(). Every host. */
+static void gles_bind_layout_locations(GLuint program)
+{
+    GLuint shaders[16];
+    GLsizei count = 0;
+    glGetAttachedShaders(program, ARRAY_SIZE(shaders), &count, shaders);
+    for (GLsizei i = 0; i < count; i++) {
+        GLint type = 0;
+        glGetShaderiv(shaders[i], GL_SHADER_TYPE, &type);
+        if (type != GL_VERTEX_SHADER) {
+            continue;
+        }
+        GLint length = 0;
+        glGetShaderiv(shaders[i], GL_SHADER_SOURCE_LENGTH, &length);
+        if (length <= 0 || length > GLES_MAX_STRING * 2) {
+            continue;
+        }
+        g_autofree char *source = g_malloc0(length + 1);
+        glGetShaderSource(shaders[i], length, NULL, source);
+        if (!strstr(source, "/*qemu_loc=")) {
+            continue;
+        }
+        GRegex *re = g_regex_new(
+            "(?:/\\*qemu_loc=([0-9]+)\\*/[ \\t\\r\\n]*attribute"
+            "|attribute[ \\t\\r\\n]+/\\*qemu_loc=([0-9]+)\\*/)"
+            "[ \\t\\r\\n]+(?:(?:lowp|mediump|highp)[ \\t\\r\\n]+)?"
+            "[A-Za-z_][A-Za-z0-9_]*[ \\t\\r\\n]+([A-Za-z_][A-Za-z0-9_]*)",
+            0, 0, NULL);
+        GMatchInfo *mi = NULL;
+        for (g_regex_match(re, source, 0, &mi);
+             g_match_info_matches(mi);
+             g_match_info_next(mi, NULL)) {
+            g_autofree char *loc_s = g_match_info_fetch(mi, 1);
+            if (!loc_s || !loc_s[0]) {
+                g_free(loc_s);
+                loc_s = g_match_info_fetch(mi, 2);
+            }
+            g_autofree char *name = g_match_info_fetch(mi, 3);
+            if (loc_s && loc_s[0] && name && name[0]) {
+                unsigned long loc = strtoul(loc_s, NULL, 10);
+                if (loc < GLES_MAX_ATTRIBS) {
+                    glBindAttribLocation(program, (GLuint)loc, name);
+                }
+            }
+        }
+        g_match_info_free(mi);
+        g_regex_unref(re);
+    }
+}
+
 #if !defined(GLES_HOST_EAGL) && !defined(GLES_HOST_ANGLE)
 #include "gles-clip-distance.h"
 
@@ -7870,6 +7949,7 @@ static GLuint gles_glsl_host(uint32_t guest);
  * attributes/uniforms. An unsupported capture link falls back to normal link. */
 static void gles_link_program(GLuint program)
 {
+    gles_bind_layout_locations(program);
     bool capture = false;
     if (gles_fetch_capture_supported()) {
         GLuint shaders[16];
@@ -8101,6 +8181,35 @@ static char *gles_glsl_trim_directives(const char *src)
     return out;
 }
 
+/*
+ * EXT_separate_shader_objects allows layout(location = N) on vertex attributes in GLSL ES 1.00 (iOS 10's system
+ * shaders use it: the Siri waveform). Desktop GLSL 1.20 rejects it, and so do ANGLE and Mesa's ES compiler though
+ * they list the extension (native Adreno takes it). Each location is kept in a comment, which
+ * gles_bind_layout_locations() binds before the link, and the #extension line is blanked (line numbers kept), also
+ * in a shader with no layout: Adreno doesn't list the extension, so `: require` would fail there. ES 3 shaders, where
+ * layout is the language's own, are left alone.
+ */
+static void gles_glsl_layout_locations(GString *out)
+{
+    if ((!strstr(out->str, "layout") && !strstr(out->str, "GL_EXT_separate_shader_objects")) ||
+        strstr(out->str, "#version 3")) {
+        return;
+    }
+    GRegex *ext = g_regex_new("(?m)^[ \\t]*#[ \\t]*extension[ \\t]+GL_EXT_separate_shader_objects\\b[^\\n]*",
+                              0, 0, NULL);
+    g_autofree char *stripped = g_regex_replace_literal(ext, out->str, out->len, 0, "", 0, NULL);
+    g_regex_unref(ext);
+    GRegex *layout_loc = g_regex_new(
+        "\\blayout[ \\t]*\\([ \\t]*location[ \\t]*=[ \\t]*([0-9]+)[ \\t]*\\)[ \\t]*",
+        0, 0, NULL);
+    g_autofree char *rewritten = stripped ? g_regex_replace(
+        layout_loc, stripped, -1, 0, "/*qemu_loc=\\1*/ ", 0, NULL) : NULL;
+    g_regex_unref(layout_loc);
+    if (rewritten) {
+        g_string_assign(out, rewritten);
+    }
+}
+
 /* ES GLSL 1.00 -> desktop GLSL 1.20: drop #version and precision statements,
  * and define the precision qualifiers away.
  *
@@ -8112,7 +8221,10 @@ static char *gles_glsl_trim_directives(const char *src)
 static char *gles_es2_glsl(const char *src)
 {
 #ifdef GLES_HOST_EGL_ES
-    return g_strdup(src);
+    GString *es = g_string_new(src);     /* the driver's own GLSL ES, but for the attribute locations */
+
+    gles_glsl_layout_locations(es);
+    return g_string_free(es, false);
 #else
     /* The extension permits redeclaring the built-in for precision. Some
      * shader generators emit that declaration even without any clip output.
@@ -8158,6 +8270,7 @@ static char *gles_es2_glsl(const char *src)
         if (!strncmp(t, "#version", 8) ||
             (!strncmp(t, "#extension", 10) &&       /* dFdx/dFdy/fwidth are core in GLSL 1.20, which knows no OES name */
              (g_strstr_len(t, p + n - t, "GL_OES_standard_derivatives") ||
+              g_strstr_len(t, p + n - t, "GL_EXT_separate_shader_objects") ||
               (g_strstr_len(t, p + n - t, "GL_APPLE_clip_distance") &&
                !strstr(src, "gl_ClipDistance"))))) {
             g_string_append_c(out, '\n');           /* keep line numbers */
@@ -8174,6 +8287,7 @@ static char *gles_es2_glsl(const char *src)
         p += n;
     }
     g_string_free(es, true);
+    gles_glsl_layout_locations(out);
     if (!strstr(src, "gl_ClipDistance") && strstr(src, "GL_APPLE_clip_distance")) {
         g_string_replace(out, "GL_APPLE_clip_distance", "QEMU_APPLE_clip_distance", 0);
         g_string_insert(out, strlen("#version 120\n"), "#define QEMU_APPLE_clip_distance 1\n");
@@ -9198,6 +9312,41 @@ static bool gles_program_uniform(CPUState *cpu, uint32_t slot, uint32_t argc,
 #include "gles-queries.h"
 #endif
 
+/* EXT_debug_label (877-878) and EXT_debug_marker (879-881): iOS 10 frameworks
+ * and Unity/GLKit apps call these unconditionally without checking
+ * GL_EXTENSIONS. Treat them as no-ops (and return an empty label for
+ * glGetObjectLabelEXT per the spec) rather than refusing them. */
+static bool gles_debug_marker_call(CPUState *cpu, uint32_t slot, uint32_t argc,
+                                   const uint32_t *a, int64_t *r)
+{
+    switch (slot) {
+    case 877: /* glLabelObjectEXT(type, object, length, label) */
+    case 879: /* glInsertEventMarkerEXT(length, marker) */
+    case 880: /* glPushGroupMarkerEXT(length, marker) */
+    case 881: /* glPopGroupMarkerEXT() */
+        *r = 0;
+        return true;
+    case 878: { /* glGetObjectLabelEXT(type, object, bufSize, length, label) */
+        if (argc < 5 || (int32_t)a[2] < 0) {
+            *r = gles_reject(GL_INVALID_VALUE);
+            return true;
+        }
+        GLsizei zero = 0;
+        char nul = '\0';
+        if (a[3]) {
+            gles_es2_write(cpu, a[3], &zero, sizeof(zero));
+        }
+        if ((int32_t)a[2] > 0 && a[4]) {
+            gles_es2_write(cpu, a[4], &nul, 1);
+        }
+        *r = 0;
+        return true;
+    }
+    default:
+        return false;
+    }
+}
+
 /* The ES 2.0 slots. False means "not an ES 2.0 slot", for the caller's
  * unhandled-slot warning. */
 static bool gles_es2_call(CPUState *cpu, uint32_t slot, uint32_t argc,
@@ -9336,6 +9485,9 @@ static bool gles_es2_call(CPUState *cpu, uint32_t slot, uint32_t argc,
         g_autofree char *fetched = gles_es2_fetch_glsl(hoisted ? hoisted : text);
 
         glsl = gles_es2_glsl(fetched);
+        if (strstr(glsl, "/*qemu_loc=") && !strstr(fetched, "/*qemu_loc=")) {
+            fprintf(stderr, "[gles] ES2 shader %u: layout(location) attributes bound at link\n", ga[0]);
+        }
 #if !defined(GLES_HOST_EAGL) && !defined(GLES_HOST_EGL_ES)
         GLint shader_type; glGetShaderiv(a[0], GL_SHADER_TYPE, &shader_type);
         if (shader_type == GL_VERTEX_SHADER) {
@@ -9379,6 +9531,7 @@ static bool gles_es2_call(CPUState *cpu, uint32_t slot, uint32_t argc,
 #if !defined(GLES_HOST_EAGL) && !defined(GLES_HOST_ANGLE)
         gles_link_program(a[0]);
 #else
+        gles_bind_layout_locations(a[0]);
         glLinkProgram(a[0]);
 #endif
         glGetProgramiv(a[0], GL_LINK_STATUS, &ok);
@@ -10704,6 +10857,9 @@ static int64_t gles_host_call_1(CPUState *cpu, uint32_t slot, uint32_t ctx,
         return 0;
     }
 
+    case GLES_ID_glIsBuffer:                    /* buffer: a name some bind or glGenBuffers made a buffer */
+        return a[0] && gh.buffers && g_hash_table_contains(gh.buffers, GUINT_TO_POINTER(a[0]));
+
     case GLES_SLOT_GET_BUFFER_PARAMETERIV: {    /* target, pname, params */
         GLESBuffer *b = gles_buffer_bound(a[0]);
         uint32_t v;
@@ -11982,7 +12138,13 @@ static int64_t gles_host_call_1(CPUState *cpu, uint32_t slot, uint32_t ctx,
         return 0;
     }
 
-    default:
+    default: {
+        int64_t r;
+
+        /* No host GL behind these, so they answer in ES 1 contexts too (iOS's ES 1.1 has the extensions). */
+        if (gles_debug_marker_call(cpu, slot, argc, a, &r)) {
+            return r;
+        }
         /* On Android every ES2 core entry is NULL in an ES1 context's
          * dispatch (see gles_native_BlendEquation), so an ES2 slot from an
          * ES1 guest context would jump to address 0: it takes the unhandled
@@ -11991,7 +12153,6 @@ static int64_t gles_host_call_1(CPUState *cpu, uint32_t slot, uint32_t ctx,
         if (gh.api_version == 2)
 #endif
         {
-            int64_t r;
             if (gles_es2_call(cpu, slot, argc, a, &r)) {
                 return r;
             }
@@ -12015,6 +12176,7 @@ static int64_t gles_host_call_1(CPUState *cpu, uint32_t slot, uint32_t ctx,
         gles_reject(GL_INVALID_OPERATION);
         if (slot == GLES_ID_glDrawRangeElements) gles_debug_mark();     /* a draw that went nowhere */
         return 0;
+    }
     }
 }
 

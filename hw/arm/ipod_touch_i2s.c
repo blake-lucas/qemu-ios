@@ -736,6 +736,10 @@ static void it_i2s_drain(IPodTouchI2SState *s, int free_bytes)
             gain[0] *= lm48821_gain(format & 0xff, 0);
             gain[1] *= lm48821_gain(format & 0xff, 1);
         }
+        if (s->codec_gain) {
+            gain[0] *= s->codec_gain(s->codec_gain_opaque, 0);
+            gain[1] *= s->codec_gain(s->codec_gain_opaque, 1);
+        }
         uint32_t contig = IT_I2S_RING_SIZE - s->ring_tail; /* bytes to buffer end */
         uint32_t chunk = s->ring_level;
         if (chunk > (uint32_t)free_bytes) {
@@ -1557,8 +1561,8 @@ static const VMStateDescription vmstate_ipod_touch_i2s = {
 static const Property ipod_touch_i2s_properties[] = {
     DEFINE_PROP_UINT32("ready-gpio-group", IPodTouchI2SState, ready_group, IT_I2S_GPIO_INT_GROUP),
     DEFINE_PROP_UINT32("ready-gpio-bit", IPodTouchI2SState, ready_bit, IT_I2S_GPIO_INT_BIT),
-    /* Whether the PCM reaches a host voice: off where the codec's analog side
-     * is not modeled (N45's WM8758 drives only the headphone jack). */
+    /* Whether the PCM reaches a host voice: off where nothing plays it (N45's
+     * WM8758 drives only the headphone jack, so with nothing in the jack). */
     DEFINE_PROP_BOOL("host-output", IPodTouchI2SState, host_output, true),
 };
 
