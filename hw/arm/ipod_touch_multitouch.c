@@ -1299,6 +1299,22 @@ void ipod_touch_multitouch_set_finger(IPodTouchMultitouchState *s, int slot,
         state_change = true;
     } else if (!down && f->phase == MT_FINGER_DOWN) {
         MTT("FINGER %d UP at (%.3f, %.3f)", slot, x, y);
+#if !defined(__APPLE__)
+        /*
+         * Motion is reported at the frame rate, so a move the host sent within
+         * a period of the lift reached the guest only as the lift's position.
+         * The host saw the finger get there first: report that motion, then
+         * the lift. iPhone OS 1.1's lock slider goes by the last moved
+         * position, so a swipe released as it reached the end of the track
+         * (BenchControl's, or a quick real one) left the knob short and the
+         * device locked. Skipped when the queue has no room for both.
+         */
+        if (f->started && (x != f->prev_x || y != f->prev_y) &&
+            ipod_touch_multitouch_can_queue(s, 0, 1, 1)) {
+            s->last_motion_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+            mt_emit_frame(s);
+        }
+#endif
         f->phase = MT_FINGER_LIFTED;
         /* The buffered START owns its origin flags. Release/end reports
          * carry no contact classification. */

@@ -189,6 +189,7 @@ struct Exynos4210UartState {
     uint32_t channel;
     bool s5l8720_irq;
     bool a6_serial;               /* "a6-serial": the A6 port (s5l8950.c), Rx latched on arrival, break sent */
+    bool rx_latch;                /* "rx-latch": Rx latched on arrival, as the A6's (the S5L8900's ports) */
     uint32_t tx_char_ns;          /* "tx-char-ns": transmit pacing, 0 = instant */
     bool cts;                     /* "cts": the far end holds CTS asserted (UMSTAT bit 0) */
     QEMUTimer *tx_done_timer;
@@ -360,7 +361,7 @@ static void exynos4210_uart_update_irq(Exynos4210UartState *s)
         if ((count && !(s->reg[I_(UCON)] & 0x80)) ||
             count >= exynos4210_uart_Rx_FIFO_trigger_level(s)) {
             exynos4210_uart_update_dmabusy(s);
-            if (!s->a6_serial) {
+            if (!s->a6_serial && !s->rx_latch) {
                 s->reg[I_(UINTSP)] |= UINTSP_RXD;
             }
             /*
@@ -377,7 +378,7 @@ static void exynos4210_uart_update_irq(Exynos4210UartState *s)
         }
     } else if (s->reg[I_(UTRSTAT)] & UTRSTAT_Rx_BUFFER_DATA_READY) {
         exynos4210_uart_update_dmabusy(s);
-        if (!s->a6_serial) {
+        if (!s->a6_serial && !s->rx_latch) {
             s->reg[I_(UINTSP)] |= UINTSP_RXD;
         }
     }
@@ -753,8 +754,12 @@ static void exynos4210_uart_receive(void *opaque, const uint8_t *buf, int size)
 
     /* S5L's fast ISR acknowledges UTRSTAT before its deferred reader drains
      * the FIFO. Latch Rx on arrival; recomputing a level on acknowledgment
-     * would immediately reassert the line and starve that reader. */
-    if (s->a6_serial &&
+     * would immediately reassert the line and starve that reader. On the
+     * original iPhone ("rx-latch") that was a storm that froze the guest: a
+     * Bluetooth reply left in UART3's 16-deep FIFO (BTServer's tty full,
+     * "ttyioss...: Software Overflow") re-raised IRQ 27 on every
+     * acknowledgment, so no thread ran again and Stop never finished. */
+    if ((s->a6_serial || s->rx_latch) &&
         (!(s->reg[I_(UFCON)] & UFCON_FIFO_ENABLE) ||
          !(s->reg[I_(UCON)] & 0x80) ||
          fifo_elements_number(&s->rx) >= exynos4210_uart_Rx_FIFO_trigger_level(s))) {
@@ -915,6 +920,7 @@ static void exynos4210_uart_realize(DeviceState *dev, Error **errp)
 static const Property exynos4210_uart_properties[] = {
     DEFINE_PROP_BOOL("s5l8720-irq", Exynos4210UartState, s5l8720_irq, false),
     DEFINE_PROP_BOOL("a6-serial", Exynos4210UartState, a6_serial, false),
+    DEFINE_PROP_BOOL("rx-latch", Exynos4210UartState, rx_latch, false),
     DEFINE_PROP_UINT32("tx-char-ns", Exynos4210UartState, tx_char_ns, 0),
     DEFINE_PROP_BOOL("cts", Exynos4210UartState, cts, false),
     DEFINE_PROP_CHR("chardev", Exynos4210UartState, chr),

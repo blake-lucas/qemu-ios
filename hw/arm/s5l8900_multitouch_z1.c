@@ -12,9 +12,9 @@
  *   D0 D0 D0 D0                     -> AA ver max_hi max_lo (interface version)
  *   8F id 8F..   (8)                -> AA x x x err|len_hi len_lo ck_hi ck_lo
  *   82 id 82..   (len+6)            -> AA x x x report[len] ck_hi ck_lo
- *   46|47|64|65 x8                  -> AA len_hi len_lo ck_hi ck_lo (frame length; interface
- *                                      versions above 0x10 put it at +4; 1.0's driver sends
- *                                      46, openiBoot 64/65)
+ *   46|47 x8                        -> AA len_hi len_lo ck_hi ck_lo (frame length, 1.0's driver)
+ *   64|65 x8                        -> AA x x x len_hi len_lo ck_hi ck_lo (frame length, 1.1's
+ *                                      driver and openiBoot, alternating 64 and 65)
  *   47|68 x(len+1)                  -> AA frame[len-2] ck_hi ck_lo (1.0: 47 right after a
  *                                      length read that offered a frame, else 47 is one)
  *
@@ -106,7 +106,7 @@ static void z1_prepare(S5L8900MultitouchZ1State *s)
 {
     IPodTouchMultitouchState *mt = &s->parent_obj;
     uint8_t *o = s->out;
-    uint32_t sum = 0, n;
+    uint32_t sum = 0, n, at;
 
     memset(o, 0, sizeof(s->out));
     s->out_len = 0;
@@ -148,10 +148,13 @@ static void z1_prepare(S5L8900MultitouchZ1State *s)
         z1_take_frame(s);
         n = s->frame ? s->frame_len + 2 : 0;
         o[0] = 0xAA;
-        /* AppleMultitouchSPI (1.0) takes the length at +1 from an interface
-         * version up to 0x10, at +4 (openiBoot's layout) from later ones. */
-        z1_put16(o + (MT_INTERFACE_VERSION > 0x10 ? 4 : 1), n);
-        z1_put16(o + (MT_INTERFACE_VERSION > 0x10 ? 6 : 3), (n >> 8) + (n & 0xFF));
+        /* The command says where the length goes, not the interface version (0x01 for both):
+         * 1.0's AppleMultitouchSPI sends 46 and reads it at +1; 1.1's sends 64/65 and reads it
+         * at +4, as openiBoot does. Read at +1, every 1.1 frame read failed and the driver
+         * killed the device ("Too many errors reading a frame of data"), so nothing took touch. */
+        at = s->cmd == 0x46 ? 1 : 4;
+        z1_put16(o + at, n);
+        z1_put16(o + at + 2, (n >> 8) + (n & 0xFF));
         s->out_len = 8;
         break;
     case 0x47:

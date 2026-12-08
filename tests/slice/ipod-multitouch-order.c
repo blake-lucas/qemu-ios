@@ -112,6 +112,26 @@ int main(void)
     assert(read_frame(&s, p) == 1 && p[46] == MT_EVENT_TOUCH_START);
     assert(read_frame(&s, p) == 1 && p[46] == MT_EVENT_TOUCH_MOVED);
     assert((int16_t)le16(p + 49) == -74 + (int)(.75f * 4720));
+    /* A move and a lift inside one report period: the move is reported, then the lift (iPhone OS 1.1's slider). */
+    ipod_touch_multitouch_reset((DeviceState *)&s);
+    ipod_touch_multitouch_set_finger(&s, 0, .2f, .5f, true);
+    assert(read_frame(&s, p) == 1 && p[46] == MT_EVENT_TOUCH_START);
+    now += 20000000;
+    ipod_touch_multitouch_set_finger(&s, 0, .5f, .5f, true);
+    assert(read_frame(&s, p) == 1 && p[46] == MT_EVENT_TOUCH_MOVED);
+    now += 5000000;
+    ipod_touch_multitouch_set_finger(&s, 0, .9f, .5f, true);   /* coalesced */
+    ipod_touch_multitouch_set_finger(&s, 0, .9f, .5f, false);
+    assert(read_frame(&s, p) == 1 && p[46] == MT_EVENT_TOUCH_MOVED);
+    assert((int16_t)le16(p + 49) == -74 + (int)(.9f * 4720));
+    assert(read_frame(&s, p) == 1 && p[46] == MT_EVENT_TOUCH_ENDED);
+    /* A lift where the last report already was adds nothing. */
+    ipod_touch_multitouch_reset((DeviceState *)&s);
+    ipod_touch_multitouch_set_finger(&s, 0, .2f, .5f, true);
+    assert(read_frame(&s, p) == 1 && p[46] == MT_EVENT_TOUCH_START);
+    now += 20000000;
+    ipod_touch_multitouch_set_finger(&s, 0, .2f, .5f, false);
+    assert(read_frame(&s, p) == 1 && p[46] == MT_EVENT_TOUCH_ENDED);
     ipod_touch_multitouch_reset((DeviceState *)&s);
     while (ipod_touch_multitouch_can_queue(&s, 1, 0, false)) {
         ipod_touch_multitouch_set_finger(&s, 0, .5f, .5f, true);
