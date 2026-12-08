@@ -61,6 +61,8 @@ typedef struct {
 #define IPOD_LEGACY_BIN ((const Bin[]){{"it_agent", "contrib/it-agent/it_agent"}, \
     {"sblaunch", "contrib/it-gles/sblaunch"}, {"sbdlicon", "contrib/it-instprogress/sbdlicon"}, \
     {"it_prefs", "build/ipod-guest/it_prefs"}, {0}})
+/* 1.x: the agent alone (its other helpers call 2.x+ SpringBoard and UIKit APIs) */
+#define IPOD_IOS1_BIN ((const Bin[]){{"it_agent", "contrib/it-agent/it_agent"}, {0}})
 /* it_prefs (contrib/it-prefs/build-ipod.sh: no Wi-Fi location) runs from the package on every iPod 2G family,
  * so devices prepared with it baked get its later settings too. */
 #define PREFS_JOB "contrib/it-prefs/com.qemu.it-prefs.plist"
@@ -88,10 +90,11 @@ typedef struct {
  * builds: exact ids or "<major>*" for every build of that iOS major (2.x = 5*, 3.x = 7*, 4.x = 8*, 5.x = 9*), so a
  * new point release needs no row here (LightTouchMac docs/matrix.md). The order is the itpacks' entry order. */
 static const Family FAMILIES[] = {
-    /* 1.x builds are 3A* and 3B* (1.1-1.1.2) and 4A* and 4B* (1.1.3-1.1.5), and the iPhone's 1A* and 1C* (1.0-1.0.2): no agent
-     * or helpers yet, the GL front end only; the legacy-linked it_boot runs there (armv6-toolchain crt1old.c/legacy.h:
-     * 1.x's crt1 and stat ABI) */
-    {"n45-ios1", "armv6", L("n45ap", "m68ap"), L("1*", "3*", "4*"), NULL, NULL,
+    /* 1.x builds are 3A* and 3B* (1.1-1.1.2) and 4A* and 4B* (1.1.3-1.1.5), and the iPhone's 1A* and 1C* (1.0-1.0.2): the
+     * GL front end and the agent, legacy-linked as the loader is (armv6-toolchain crt1old.c/legacy.h: 1.x's crt1 and stat
+     * ABI). The agent gives Stop the clean halt, files, spawn, sync and the clock; launch, frontmost and lockstatus answer
+     * -ENOSYS (no SpringBoardServices calls there) and there is no pasteboard. No other helpers yet. */
+    {"n45-ios1", "armv6", L("n45ap", "m68ap"), L("1*", "3*", "4*"), IPOD_IOS1_BIN, L("contrib/it-agent/com.qemu.it-agent.plist"),
      (const Hook[]){{"contrib/it-gles/OpenGLES-1x", OPENGLES, 1}, {0}}},
     {"n72-ios2", "armv6", L("n72ap"), L("5*"), IPOD_LEGACY_BIN, IPOD_JOBS, N72_HOOKS},
     /* 3.0 (7A341, the iPod 2G's only 3.0 build) has 3.1's engine ABI but 2.x's dyld (no LC_DYLD_INFO_ONLY):
