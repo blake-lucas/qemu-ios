@@ -3593,7 +3593,14 @@ static void gles_check_texcoords(void)
 {
     static bool warned;
 
-    if (warned || !glIsEnabled(GL_TEXTURE_2D) || gles_texcoord_mask()) {
+    /* GL_TEXTURE_2D is an ES 1 capability: an ES host's ES 2 context answers
+     * glIsEnabled of it with INVALID_ENUM. Strict mode drained that right after
+     * as the draw's own error, so every Android log showed "REFUSED
+     * draw-error:0x500" for the first ES 2 draw (CoreAnimation's), a lead in
+     * issues 66 and 67 that was ours and harmless; with IT_GLES_STRICT=0 it
+     * would have reached the guest's next glGetError. ES 2 has no
+     * fixed-function texturing to warn about. */
+    if (warned || gh.api_version == 2 || !glIsEnabled(GL_TEXTURE_2D) || gles_texcoord_mask()) {
         return;
     }
     warned = true;
