@@ -409,6 +409,27 @@ static void gles_native_levels_generated(GLenum native_target)
         }
     }
 }
+/*
+ * The sized internal format an unsized GL_RED or GL_RG upload (EXT_texture_rg's form, which iOS's drivers take) needs
+ * on this host, or `internal` itself. ES 3 takes RED and RG data only into a sized format (R8, RG8, R32F, RG32F), so a
+ * driver without EXT_texture_rg refuses `glTexImage2D(..., GL_RED, ..., GL_RED, GL_UNSIGNED_BYTE, ...)` with
+ * GL_INVALID_OPERATION: Adreno did, for F1 Race Stars' font atlases (issue 46, upload-error:0xde1:0x502), whose text
+ * then never drew. An ES 2 host has no sized formats and keeps the unsized one.
+ */
+static GLint gles_native_rg_internal(GLint internal, GLenum format, GLenum type)
+{
+    static int sized=-1;          /* the host's ES 2 contexts' answer: every one is the same driver's */
+    if (internal != format || (format != GL_RED && format != GL_RG) || gles_egl_current->api != 2) return internal;
+    if (sized < 0) {
+        const char *version=(const char *)glGetString(GL_VERSION);
+        sized=!gles_native_extension((const char *)glGetString(GL_EXTENSIONS),"GL_EXT_texture_rg") &&
+              version && strncmp(version,"OpenGL ES 2",11) != 0;
+    }
+    if (!sized) return internal;
+    if (type == GL_UNSIGNED_BYTE) return format == GL_RED ? GL_R8 : GL_RG8;
+    if (type == GL_FLOAT) return format == GL_RED ? GL_R32F : GL_RG32F;
+    return internal;
+}
 static void gles_native_tex_image(GLenum target, GLint level, GLint internal, GLsizei w, GLsizei h,
                                   GLint border, GLenum format, GLenum type, const void *pixels)
 {
@@ -446,6 +467,7 @@ static void gles_native_tex_image(GLenum target, GLint level, GLint internal, GL
         }
         format = GL_RGBA;
     }
+    internal=gles_native_rg_internal(internal,format,type);
     GLuint old=gles_native_texture_start(target);
     GLenum native_target=gles_native_target(target);
     glPixelStorei(GL_UNPACK_ALIGNMENT,1);
