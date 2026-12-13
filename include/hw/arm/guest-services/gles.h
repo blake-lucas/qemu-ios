@@ -469,6 +469,9 @@ void gles_host_stats(uint64_t *draws, uint64_t *presents);
 void gles_host_prof(uint64_t *call_ns, uint64_t *present_ns);
 void gles_host_reset(void);
 int gles_host_context_count(void);
+/* Why the host has no GL context for the guest (a sentence for the user), from the first failure; false while none
+ * has failed. buf may be NULL. */
+bool gles_host_problem(char *buf, size_t cap);
 /* Every refusal the bridge makes, by name ("surface:A008", "teximage:0x1906/0x8033",
  * "slot:807"), counted per call and logged once; a guest shim reports its own through
  * GLES_OP_LOG as "[gles-reject] NAME COUNT". True the first time a name is seen, so the

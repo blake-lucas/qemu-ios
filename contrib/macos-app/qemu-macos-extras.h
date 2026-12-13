@@ -134,13 +134,17 @@ int32_t qemu_ios_gles_protocol(int64_t *serial);
 
 /* Live host GL contexts cannot be included in a snapshot. */
 int qemu_ios_gles_contexts(void);
+/* Why the host gave the guest no GL context (a sentence naming the renderer and what it lacks), kept from the
+ * first failure; false while none failed. Without one the guest's screen stays on the Apple logo, so the app shows
+ * this. buf (may be NULL) gets at most cap bytes, NUL-terminated. API 2.7. */
+bool qemu_ios_gles_host_problem(char *buf, size_t cap);
 /* Loaded Mach-O UUID; NULL if unavailable. */
 const char *qemu_ios_build_id(void);
 
 /* This C API's version, major << 16 | minor. A minor bump only adds entry points;
  * a major bump removes or changes one, and a host built for another major refuses
  * the dylib. */
-#define QEMU_IOS_API_VERSION ((2u << 16) | 6u)
+#define QEMU_IOS_API_VERSION ((2u << 16) | 7u)
 uint32_t qemu_ios_api_version(void);
 
 /* Machine controls. */

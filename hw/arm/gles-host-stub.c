@@ -42,6 +42,8 @@ void gles_host_reset(void)
 }
 
 int gles_host_context_count(void) { return 0; }
+/* A build without host GL refuses every guest call by design; the guest's software renderer is the expected path. */
+bool gles_host_problem(char *buf, size_t cap) { return false; }
 
 /* No bridge, so nothing is ever refused by it. */
 bool gles_host_refuse(const char *fmt, ...) { return false; }

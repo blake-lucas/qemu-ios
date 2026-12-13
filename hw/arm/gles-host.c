@@ -206,6 +206,9 @@ void gles_eagl_iosurface_unlock(void);
 
 #else /* macOS: legacy CGL */
 
+/* Defined below; the context backends included here say why they failed. */
+static void G_GNUC_PRINTF(1, 2) gles_host_problem_set(const char *fmt, ...);
+
 #ifdef GLES_HOST_WGL
 #include <GL/glew.h>
 #include "gles-host-wgl.c.inc"
@@ -890,6 +893,40 @@ void gles_host_set_a6(bool on)
 #else
 extern bool gles_host_a6;
 #endif
+
+/*
+ * Why the host gave no GL context, kept from the first failure for the app (qemu_ios_gles_host_problem). Without a
+ * context every guest GL call is refused, and iOS 7's backboardd then sits on a flashing Apple logo logging
+ * "CoreAnimation: rendering error ffffffff" (issue 49), so the app says what the host lacks instead. A backend sets
+ * the detail (renderer, what was missing); gles_host_init falls back to a generic one.
+ */
+static QemuSpin gles_problem_lock;
+static char gles_problem[256];
+
+static void G_GNUC_PRINTF(1, 2) gles_host_problem_set(const char *fmt, ...)
+{
+    va_list ap;
+
+    QEMU_LOCK_GUARD(&gles_problem_lock);
+    if (gles_problem[0]) {
+        return;
+    }
+    va_start(ap, fmt);
+    vsnprintf(gles_problem, sizeof(gles_problem), fmt, ap);
+    va_end(ap);
+}
+
+bool gles_host_problem(char *buf, size_t cap)
+{
+    QEMU_LOCK_GUARD(&gles_problem_lock);
+    if (!gles_problem[0]) {
+        return false;
+    }
+    if (buf && cap) {
+        g_strlcpy(buf, gles_problem, cap);
+    }
+    return true;
+}
 #define gles_a6 gles_host_a6
 #define gh (*gh_current)
 
@@ -1708,6 +1745,7 @@ static bool gles_host_init(void)
     if (!gles_platform_context_create()) {
         if (legacy) gles_end_context();
         gh.failed = true;
+        gles_host_problem_set("the host's OpenGL gave no context the emulated graphics can use");
         return false;
     }
 #ifdef GLES_HOST_EGL_ES

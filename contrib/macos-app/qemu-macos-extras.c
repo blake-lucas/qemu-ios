@@ -888,6 +888,13 @@ int qemu_ios_gles_contexts(void)
     return qemu_ios_ui_ready() ? gles_host_context_count() : 0;
 }
 
+/* hw/arm/gles-host.c; its own lock, safe from the host thread at any time. */
+extern bool gles_host_problem(char *buf, size_t cap);
+bool qemu_ios_gles_host_problem(char *buf, size_t cap)
+{
+    return gles_host_problem(buf, cap);
+}
+
 /* hw/arm/guest-package.c; its own lock, so no BQL or ready check needed. */
 extern bool guest_pkg_last_report(int64_t *serial, int32_t *result);
 extern int32_t guest_pkg_gles_protocol(int64_t *serial);
