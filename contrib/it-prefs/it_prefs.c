@@ -11,14 +11,19 @@
  *   com.apple.springboard SBHideACPower = true
  *       SpringBoard's own switch for the AC-power UI: no charging chime, no plug in the status bar, the
  *       wallpaper (not the charging battery) on the lock screen. The emulated USB cable is always in.
- *   com.apple.springboard SBNoWatchdogs = true (1.x-5.x), com.apple.backboardd BKNoWatchdogs = true (6.x-7.x)
- *       The app watchdogs' own off switch, read at each watchdog decision (-[SBApplication shouldWatchdog]
- *       in 5.1.1's SpringBoard, the same check in 6.1.6's backboardd). iOS kills an app that hasn't
- *       finished launching in 20 s ("failed to launch in time", 0x8badf00d), a limit set for the real
- *       CPU; an emulated device on a slower host runs a heavy launch past it (Bounce the Bunny and
- *       Caribbean Zombie on an Adreno 618 phone, GitHub issues 66 and 67, both CPU-bound in the app).
- *       With them off a slow launch finishes late instead of being killed; a hung app is left to the
- *       user (Home) instead of iOS.
+ *   com.apple.springboard SBNoWatchdogs = true, com.apple.backboardd BKNoWatchdogs = true
+ *       The app watchdogs' own off switch: SpringBoard names SBNoWatchdogs on 3.1.3, 4.2.1 and 5.1.1
+ *       (-[SBApplication shouldWatchdog] reads it on 5.1.1), backboardd BKNoWatchdogs on 6.1.6 and 7.1.2
+ *       (the same check); 1.x/2.x weren't looked at, and iOS 10 moved the watchdogs to FrontBoard.
+ *       iOS kills an app that hasn't finished launching in 20 s ("failed to launch in time",
+ *       0x8badf00d), a limit set for the real CPU; an emulated device on a slower host runs a heavy
+ *       launch past it (Bounce the Bunny and Caribbean Zombie on an Adreno 618 phone, GitHub issues 66
+ *       and 67, both CPU-bound in the app). With them off a slow launch finishes late instead of being
+ *       killed; a hung app is left to the user (Home) instead of iOS. The reader takes the key through
+ *       CFPreferences, which caches its domain from its first read, so a value written in a boot counts
+ *       from the next one: a device prepared with this package has it from its first user boot (the
+ *       seal boot writes it; 7.x's halts first, so there it is the second), one that takes the package
+ *       later from the boot after (n81 6.1.6: killed on the boot that wrote it, not on the next).
  *   com.apple.locationd AppleLocationServer = http://10.0.2.100:3128/clls/wloc,
  *                       AppleLocationServerRequiresCert = false
  *       Wi-Fi location (docs/ipad1/location.md): locationd ignores the PAC and
