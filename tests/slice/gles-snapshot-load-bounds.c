@@ -12,7 +12,10 @@
  * SLICE:surface hw/arm/gles-host.c range uint32_t base, stride, width, height, format, uv, uvstride; | #define GLES_SURFACE_SNAP_BYTES
  * SLICE hw/arm/gles-host.c define GLES_MAX_NAMES|GLES_MAX_STRING
  * SLICE hw/arm/gles-host.c fn gles_surface_bpp gles_glsl_table gles_uloc_table gles_glsl_source_table gles_uloc_map
- * SLICE hw/arm/gles-host-snapshot.c.inc fn snap_surface_ok snap_get_glsl_source snap_get_glsl
+ * SLICE hw/arm/gles-separate-shaders.h define GLES_SSO_
+ * SLICE hw/arm/gles-separate-shaders.h typedef GLESSsoProgram
+ * SLICE hw/arm/gles-separate-shaders.h fn gles_sso_program_free gles_sso_table gles_sso_pair_table gles_sso_program
+ * SLICE hw/arm/gles-host-snapshot.c.inc fn snap_surface_ok snap_get_glsl_source snap_get_sso snap_get_glsl
  * PKG glib-2.0
  */
 #include <assert.h>
@@ -29,8 +32,8 @@ typedef uint64_t ram_addr_t;
 #define GL_TEXTURE_2D 0x0DE1
 #define GL_TEXTURE_RECTANGLE_ARB 0x84F5
 
-typedef struct { GHashTable *glsl, *uloc, *glsl_source; uint32_t glsl_next; } GLESGroup;
-static struct { GLESGroup *group; GHashTable *glsl, *uloc, *glsl_source; uint32_t glsl_next; } gh;
+typedef struct { GHashTable *glsl, *uloc, *glsl_source, *sso, *sso_pairs; uint32_t glsl_next; } GLESGroup;
+static struct { GLESGroup *group; GHashTable *glsl, *uloc, *glsl_source, *sso, *sso_pairs; uint32_t glsl_next; } gh;
 
 /* GL, as far as the load calls it: every string it is handed must be one. */
 static GLuint names;
@@ -50,6 +53,10 @@ static GLint glGetUniformLocation(GLuint pr, const GLchar *name) { (void)pr; ass
 static void gles_link_program(GLuint pr) { (void)pr; }
 static void gles_fetch_link(GLuint pr) { (void)pr; }
 static void snap_set_uniform(GLint loc, GLenum type, const GLfloat *v) { (void)loc; (void)type; (void)v; }
+static GLuint gles_glsl_host(uint32_t guest) { (void)guest; return 0; }
+static bool glIsProgram(GLuint pr) { (void)pr; return false; }
+struct GLESSsoProgram;
+static void gles_sso_find_partner(struct GLESSsoProgram *p, GLuint host) { (void)p; (void)host; }
 
 typedef struct {
 #include "surface.h"

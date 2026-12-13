@@ -31,7 +31,7 @@
  */
 
 #define SNAP_MAGIC   0x534c4731u     /* "1GLS" */
-#define SNAP_VERSION 9                /* 9: objects by the bridge's records (sparse names), framebuffers and texture 0 per context, cube maps, the bridge's own tables; 8: the iPhone 5's GL state (buffer usage and maps, drawable renderbuffers, shader clip planes, queries, texture storage levels); 7: vertex array objects; 6: OES_matrix_palette; 5: surfaces' page lists; 4: the guest's GLES API; 3 to 5 load without it */
+#define SNAP_VERSION 10               /* 10: separable programs and program pipelines (EXT_separate_shader_objects); 9: objects by the bridge's records (sparse names), framebuffers and texture 0 per context, cube maps, the bridge's own tables; 8: the iPhone 5's GL state (buffer usage and maps, drawable renderbuffers, shader clip planes, queries, texture storage levels); 7: vertex array objects; 6: OES_matrix_palette; 5: surfaces' page lists; 4: the guest's GLES API; 3 to 5 load without it */
 #define SNAP_SCAN_GAP 256            /* names probed past the last live one */
 
 static uint32_t gles_group_handle(GLESGroup *group);
@@ -1538,6 +1538,49 @@ static void snap_get_glsl_source(SnapR *r)
     }
 }
 
+/* 10: which programs are separable (gles-separate-shaders.h), as of the guest's parameter and of their last link,
+ * and the stages that link had. A lone stage's partner shader travels as an attached shader of its program, found
+ * again by its mark; the pairs' programs are linked again at their next draw. */
+static void snap_put_sso(SnapW *w)
+{
+    GHashTable *t = *gles_sso_table();
+    GHashTableIter it;
+    gpointer k, v;
+
+    sw32(w, t ? g_hash_table_size(t) : 0);
+    if (!t) return;
+    g_hash_table_iter_init(&it, t);
+    while (g_hash_table_iter_next(&it, &k, &v)) {
+        GLESSsoProgram *p = v;
+        sw32(w, GPOINTER_TO_UINT(k));
+        sw32(w, p->separable | p->linked_separable << 1);
+        sw32(w, p->stages);
+    }
+}
+
+static void snap_get_sso(SnapR *r)
+{
+    uint32_t n = sr32(r);
+
+    if (n > GLES_MAX_NAMES) {
+        r->bad = true;
+        return;
+    }
+    for (uint32_t i = 0; i < n && !r->bad; i++) {
+        uint32_t guest = sr32(r), flags = sr32(r), stages = sr32(r);
+        GLuint host = gles_glsl_host(guest);
+        if (!guest || stages > (GLES_SSO_VERTEX_BIT | GLES_SSO_FRAGMENT_BIT)) {
+            r->bad = true;
+            break;
+        }
+        GLESSsoProgram *p = gles_sso_program(guest, true);
+        p->separable = flags & 1;
+        p->linked_separable = (flags >> 1) & 1;
+        p->stages = stages;
+        if (host && glIsProgram(host)) gles_sso_find_partner(p, host);
+    }
+}
+
 /* Shaders and programs: saved under their guest ids, recreated with new host
  * ids. Programs link against their shaders, so shaders go first. */
 static void snap_put_glsl(SnapW *w)
@@ -1552,8 +1595,10 @@ static void snap_put_glsl(SnapW *w)
     if (!snap_shaders() || !*t) {
         sw32(w, 0);
         snap_put_glsl_source(w);
+        snap_put_sso(w);
         return;
     }
+    gles_sso_flush_all();       /* the values a separable program's pipelines were given, read back below */
     sw32(w, g_hash_table_size(*t));
     for (int pass = 0; pass < 2; pass++) {
         g_hash_table_iter_init(&it, *t);
@@ -1642,6 +1687,7 @@ static void snap_put_glsl(SnapW *w)
         }
     }
     snap_put_glsl_source(w);
+    snap_put_sso(w);
 }
 
 static void snap_set_uniform(GLint loc, GLenum type, const GLfloat *v)
@@ -1675,6 +1721,8 @@ static void snap_get_glsl(SnapR *r, uint32_t version)
     g_hash_table_remove_all(*t);
     if (*gles_uloc_table()) g_hash_table_remove_all(*gles_uloc_table());
     if (*gles_glsl_source_table()) g_hash_table_remove_all(*gles_glsl_source_table());
+    if (*gles_sso_table()) g_hash_table_remove_all(*gles_sso_table());
+    if (*gles_sso_pair_table()) g_hash_table_remove_all(*gles_sso_pair_table());
     for (uint32_t i = 0; i < n && !r->bad; i++) {
         uint32_t guest = sr32(r), prog = sr32(r), len;
         if (!prog) {
@@ -1739,6 +1787,7 @@ static void snap_get_glsl(SnapR *r, uint32_t version)
         }
     }
     if (version >= 9) snap_get_glsl_source(r);
+    if (version >= 10) snap_get_sso(r);
 }
 
 /* All shared objects of the namespace of `h`, the current context. Its framebuffers go with each context
@@ -1890,9 +1939,24 @@ static void snap_put_bridge(SnapW *w, GLESHost *h)
             swbytes(w, v, 4 * sizeof(GLint));
         }
     }
+    /* 10: program pipelines */
+    sw32(w, h->pipeline_next);
+    sw32(w, h->pipeline_bound);
+    sw32(w, h->pipelines ? g_hash_table_size(h->pipelines) : 0);
+    if (h->pipelines) {
+        g_hash_table_iter_init(&it, h->pipelines);
+        while (g_hash_table_iter_next(&it, &k, &v)) {
+            GLESSsoPipeline *p = v;
+            sw32(w, GPOINTER_TO_UINT(k));
+            sw32(w, p->created | p->validated << 1);
+            sw32(w, p->vertex);
+            sw32(w, p->fragment);
+            sw32(w, p->active);
+        }
+    }
 }
 
-static void snap_get_bridge(SnapR *r, GLESHost *h)
+static void snap_get_bridge(SnapR *r, GLESHost *h, uint32_t version)
 {
     uint32_t n, len, total = 0;
 
@@ -1954,6 +2018,34 @@ static void snap_get_bridge(SnapR *r, GLESHost *h)
         }
         if (!h->crop) h->crop = g_hash_table_new_full(g_direct_hash, g_direct_equal, NULL, g_free);
         g_hash_table_replace(h->crop, GUINT_TO_POINTER(name), g_memdup2(p, len));
+    }
+    if (h->pipelines) g_hash_table_remove_all(h->pipelines);
+    h->pipeline_next = h->pipeline_bound = 0;
+    h->sso_draw = 0;
+    if (version < 10) return;
+    h->pipeline_next = sr32(r);
+    h->pipeline_bound = sr32(r);
+    n = sr32(r);
+    if (n > GLES_MAX_NAMES) r->bad = true;
+    for (uint32_t i = 0; i < n && !r->bad; i++) {
+        uint32_t name = sr32(r), flags = sr32(r);
+        GLESSsoPipeline *p = g_new0(GLESSsoPipeline, 1);
+        p->created = flags & 1;
+        p->validated = (flags >> 1) & 1;
+        p->vertex = sr32(r);
+        p->fragment = sr32(r);
+        p->active = sr32(r);
+        if (!name) {
+            g_free(p);
+            r->bad = true;
+            break;
+        }
+        if (!h->pipelines) h->pipelines = g_hash_table_new_full(g_direct_hash, g_direct_equal, NULL, g_free);
+        g_hash_table_replace(h->pipelines, GUINT_TO_POINTER(name), p);
+    }
+    if (h->pipeline_bound &&
+        !(h->pipelines && g_hash_table_contains(h->pipelines, GUINT_TO_POINTER(h->pipeline_bound)))) {
+        r->bad = true;
     }
 }
 
@@ -2113,7 +2205,7 @@ static void snap_get_host(SnapR *r, GLESHost *h, uint32_t version)
             r->bad = true;
         }
     }
-    if (version >= 9) snap_get_bridge(r, h);
+    if (version >= 9) snap_get_bridge(r, h, version);
 }
 
 /* ---- sections ------------------------------------------------------------- */

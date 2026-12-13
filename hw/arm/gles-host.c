@@ -521,6 +521,8 @@ typedef struct {
     GHashTable *glsl_source;    /* guest shader id -> the source the guest gave (glGetShaderSource) */
     GHashTable *uloc;           /* guest program id -> uniform location map */
     GHashTable *fetch_programs; /* host program id -> translated fetch metadata */
+    GHashTable *sso;            /* guest program id -> GLESSsoProgram (gles-separate-shaders.h) */
+    GHashTable *sso_pairs;      /* pipeline program pairs -> GLESSsoPair, the host programs that draw them */
 } GLESGroup;
 
 typedef struct {
@@ -830,6 +832,12 @@ typedef struct {
      * glGetFramebufferAttachmentParameteriv: the drawable's attachments never reach the host. */
     GHashTable *fb_attach;
     GHashTable *fetch_programs;
+    GHashTable *sso, *sso_pairs;        /* as GLESGroup's, for a context without a group */
+    /* EXT_separate_shader_objects (gles-separate-shaders.h): the context's program pipelines by name, the last name
+     * given, the bound one, and the host program of the pipeline draw in progress. */
+    GHashTable *pipelines;
+    uint32_t pipeline_next, pipeline_bound;
+    GLuint sso_draw;
     /* gles_matrix_push: the matrices each stack keeps past the host's depth, how many in all, and the host's
      * maximum depth per kind (modelview, projection, texture; 0 until asked). */
     GLESMatrixStack matrix_stack[GLES_MATRIX_STACKS];
@@ -3151,6 +3159,7 @@ static unsigned gles_query_count(uint32_t pname)
     case 0x8800: case 0x8801: case 0x8802: case 0x8803: /* STENCIL_BACK_* */
     case 0x8CA3: case 0x8CA4: case 0x8CA5:
     case GLES_VERTEX_ARRAY_BINDING_OES:
+    case 0x825A:                                        /* PROGRAM_PIPELINE_BINDING_EXT */
         return 1;
     case GL_COMPRESSED_TEXTURE_FORMATS:
         return gles_compressed_count();
@@ -3763,10 +3772,12 @@ static bool gles_program_fetches(GLuint program)
  * program and the target. A driver that dies inside a draw leaves no other
  * trace of what it was asked to do.
  */
+static GLuint gles_draw_program(void);
+
 static void gles_draw_record(const char *what, uint32_t mode, uint32_t count, uint32_t attribs)
 {
     QemuIosCrashNote *n = &qemu_ios_crash_note_data;
-    GLuint program = gh.program ? gles_glsl_host(gh.program) : 0;
+    GLuint program = gles_draw_program();
 
     n->draw_mode = mode;
     n->draw_count = count;
@@ -7833,7 +7844,7 @@ static bool gles_refresh_surfaces_1(CPUState *cpu)
              * whatever is bound (no glEnable), so every bound surface counts.
              * Checking the enable under ES 2.0 left CoreAnimation's in-place
              * IOSurface updates (the slide-to-unlock shimmer) un-refreshed. */
-            if (!gh.program && !glIsEnabled(targets[t])) continue;
+            if (!gles_draw_program() && !glIsEnabled(targets[t])) continue;
             glGetIntegerv(bindings[t], &name);
             if (!name || name == attachment) continue;
 #ifdef GLES_HOST_EGL_ES
@@ -8975,7 +8986,7 @@ static int64_t gles_es2_draw(CPUState *cpu, bool elements, const uint32_t *a)
         return -1;
     }
 #if !defined(GLES_HOST_EAGL) && !defined(GLES_HOST_ANGLE)
-    GLESFetchProgram *clip = gles_fetch_program(gles_glsl_host(gh.program));
+    GLESFetchProgram *clip = gles_fetch_program(gles_draw_program());
     if (clip && clip->clip[0] >= 0 && gh.clip_enabled) {
         GLint samples = 0; glGetIntegerv(GL_SAMPLES, &samples);
         if (samples > 1) {
@@ -9046,9 +9057,9 @@ static int64_t gles_es2_draw(CPUState *cpu, bool elements, const uint32_t *a)
         /* an attribute page is being faulted in: the call is reissued */
     }
 #if !defined(GLES_HOST_EAGL) && !defined(GLES_HOST_ANGLE)
-    else if (gles_fetch_program(gles_glsl_host(gh.program)) &&
-             gles_fetch_program(gles_glsl_host(gh.program))->sampler >= 0) {
-        if (!gles_fetch_draw(gles_fetch_program(gles_glsl_host(gh.program)), mode, count, idx, isz)) {
+    else if (gles_fetch_program(gles_draw_program()) &&
+             gles_fetch_program(gles_draw_program())->sampler >= 0) {
+        if (!gles_fetch_draw(gles_fetch_program(gles_draw_program()), mode, count, idx, isz)) {
             gles_reject(GL_OUT_OF_MEMORY);
         }
     }
@@ -9282,6 +9293,8 @@ static GLint gles_uloc_guest(uint32_t program, GLint host)
 static bool gles_es2_call(CPUState *cpu, uint32_t slot, uint32_t argc,
                           const uint32_t *ga, int64_t *r);
 
+#include "gles-separate-shaders.h"
+
 /* EXT_separate_shader_objects also permits direct updates of ordinary linked
  * programs. The legacy host has no glProgramUniform, so bind only around the
  * existing uniform dispatcher, including its guest-location and memory checks. */
@@ -9299,6 +9312,12 @@ static bool gles_program_uniform(CPUState *cpu, uint32_t slot, uint32_t argc,
     if (target && glIsProgram(target)) { glGetProgramiv(target, GL_LINK_STATUS, &linked); }
     if (!linked) {
         *r = gles_reject(GL_INVALID_OPERATION);
+        return true;
+    }
+    if (gles_sso_on() && a[0] != gh.program && gles_sso_linked(a[0])) {
+        /* A separable program's value waits for its pipeline's draw (gles-separate-shaders.h). */
+        gles_sso_note(cpu, a[0], ordinary[slot - 892], a + 1, true);
+        *r = 0;
         return true;
     }
     GLint previous;
@@ -9365,6 +9384,23 @@ static bool gles_es2_call(CPUState *cpu, uint32_t slot, uint32_t argc,
 #endif
     if (gles_program_uniform(cpu, slot, argc, ga, r)) {
         return true;
+    }
+    if (gles_sso_call(cpu, slot, argc, ga, r)) {
+        return true;
+    }
+    if (slot >= 602 && slot <= 620 && !gh.program && gh.pipeline_bound) {
+        /* No glUseProgram program: glUniform* sets the pipeline's active program's (EXT_separate_shader_objects). */
+        GLESSsoPipeline *pipeline = gles_sso_pipeline(gh.pipeline_bound);
+        if (!pipeline || !pipeline->active) {
+            *r = gles_reject(GL_INVALID_OPERATION);
+        } else {
+            gles_sso_note(cpu, pipeline->active, slot, ga, true);
+            *r = 0;
+        }
+        return true;
+    }
+    if (slot >= 602 && slot <= 620 && gh.program) {
+        gles_sso_note(cpu, gh.program, slot, ga, false);    /* a separable program's, for its pipelines */
     }
 
     memcpy(a, ga, MIN(argc, 10) * sizeof(*a));
@@ -9449,14 +9485,22 @@ static bool gles_es2_call(CPUState *cpu, uint32_t slot, uint32_t argc,
         uint32_t *next;
         GHashTable **t = gles_glsl_table(&next);
         if (!a[0]) break;
-        if (glIsProgram(a[0])) { gles_fetch_forget(a[0]); glDeleteProgram(a[0]); }
-        else glDeleteShader(a[0]);
+        if (glIsProgram(a[0])) {
+            gles_fetch_forget(a[0]);
+            gles_sso_forget_pairs(ga[0]);
+            if (*gles_sso_table()) g_hash_table_remove(*gles_sso_table(), GUINT_TO_POINTER(ga[0]));
+            glDeleteProgram(a[0]);
+        } else {
+            glDeleteShader(a[0]);
+        }
         g_hash_table_remove(*t, GUINT_TO_POINTER(ga[0]));
         if (*gles_uloc_table()) g_hash_table_remove(*gles_uloc_table(), GUINT_TO_POINTER(ga[0]));
         if (*gles_glsl_source_table()) g_hash_table_remove(*gles_glsl_source_table(), GUINT_TO_POINTER(ga[0]));
         break;
     }
-    case 593: glDetachShader(a[0], a[1]); break;
+    case 593:
+        if (!gles_sso_detach(ga[0], a[0], a[1])) glDetachShader(a[0], a[1]);
+        break;
     case 594: *r = gles_glsl_new(glCreateShader(a[0])); break;
     case 595: {                                 /* shader, count, char**, int* */
         g_autofree uint32_t *strs = gles_es2_fetch(cpu, a[2], a[1]);
@@ -9526,12 +9570,15 @@ static bool gles_es2_call(CPUState *cpu, uint32_t slot, uint32_t argc,
         break;
     }
     case 597: *r = gles_glsl_new(glCreateProgram()); break;
-    case 598: glAttachShader(a[0], a[1]); break;
+    case 598:
+        if (!gles_sso_reattach(ga[0], a[1])) glAttachShader(a[0], a[1]);
+        break;
     case 599: {
         GLint ok = 0;
         if (*gles_uloc_table()) {   /* a fresh link: the guest queries anew */
             g_hash_table_remove(*gles_uloc_table(), GUINT_TO_POINTER(ga[0]));
         }
+        gles_sso_prelink(ga[0], a[0]);
 #if !defined(GLES_HOST_EAGL) && !defined(GLES_HOST_ANGLE)
         gles_link_program(a[0]);
 #else
@@ -9550,6 +9597,7 @@ static bool gles_es2_call(CPUState *cpu, uint32_t slot, uint32_t argc,
         break;
     }
     case 600:                                      /* gh.program set above */
+        gles_sso_flush(ga[0]);
         gles_es2_use_program(a[0]);
         gh.fetch_sampler = a[0] ? glGetUniformLocation(a[0], "gles_fetch") : -1;
         gh.fetch_size = a[0] ? glGetUniformLocation(a[0], "gles_fetch_size") : -1;
@@ -9607,7 +9655,15 @@ static bool gles_es2_call(CPUState *cpu, uint32_t slot, uint32_t argc,
         GLint out = 0;
         const char *text = slot == 657 && a[1] == GL_SHADER_SOURCE_LENGTH ? gles_glsl_source(ga[0]) : NULL;
         if (slot == 657) glGetShaderiv(a[0], a[1], &out);
-        else glGetProgramiv(a[0], a[1], &out);
+        else if (a[1] == GLES_SSO_SEPARABLE && gles_sso_on() && a[0] && glIsProgram(a[0])) {
+            GLESSsoProgram *sso = gles_sso_program(ga[0], false);
+            out = sso && sso->separable;
+        } else glGetProgramiv(a[0], a[1], &out);
+        if (slot == 658 && a[1] == GL_ATTACHED_SHADERS && gles_sso_program(ga[0], false)) {
+            GLESSsoProgram *sso = gles_sso_program(ga[0], false);
+            /* the partner and the detached stages (gles-separate-shaders.h) are the bridge's */
+            out -= !!sso->partner + !!sso->hidden[0] + !!sso->hidden[1];
+        }
         if (text && a[0]) out = *text ? strlen(text) + 1 : 0;
         GLESFetchProgram *fetch = slot == 658 ? gles_fetch_program(a[0]) : NULL;
         if (fetch && a[1] == GL_ACTIVE_UNIFORMS) out = fetch->uniforms->len;
@@ -9620,8 +9676,19 @@ static bool gles_es2_call(CPUState *cpu, uint32_t slot, uint32_t argc,
     case 759: {                                 /* program, max, *count, shaders* */
         GLuint sh[16];
         GLsizei n = 0;
-        glGetAttachedShaders(a[0], MIN(a[1], 16), &n, sh);
-        for (GLsizei k = 0; k < n; k++) sh[k] = gles_glsl_guest(sh[k]);
+        GLESSsoProgram *sso = gles_sso_program(ga[0], false);
+        if ((GLsizei)a[1] < 0) { *r = gles_reject(GL_INVALID_VALUE); break; }
+        glGetAttachedShaders(a[0], 16, &n, sh);
+        for (GLsizei k = 0; k < n; k++) {
+            if (gles_sso_hides(sso, sh[k])) {   /* the bridge's (gles-separate-shaders.h) */
+                memmove(sh + k, sh + k + 1, (n - k - 1) * sizeof(*sh));
+                n--;
+                k--;
+                continue;
+            }
+            sh[k] = gles_glsl_guest(sh[k]);
+        }
+        n = MIN(n, (GLsizei)a[1]);
         if (a[2]) gles_es2_write(cpu, a[2], &n, 4);
         if (a[3] && n) gles_es2_write(cpu, a[3], sh, n * 4);
         break;
@@ -9999,6 +10066,9 @@ static int64_t gles_host_call_1(CPUState *cpu, uint32_t slot, uint32_t ctx,
         if (gh.program) {
             return gles_es2_draw(cpu, false, a);
         }
+        if (gh.pipeline_bound) {
+            return gles_sso_draw(cpu, false, a);
+        }
         if (!gh.vertex.enabled) {
             return 0;
         }
@@ -10036,6 +10106,9 @@ static int64_t gles_host_call_1(CPUState *cpu, uint32_t slot, uint32_t ctx,
 
         if (gh.program) {
             return gles_es2_draw(cpu, true, a);
+        }
+        if (gh.pipeline_bound) {
+            return gles_sso_draw(cpu, true, a);
         }
 
         /* With an ELEMENT_ARRAY_BUFFER bound, `indices` is an offset into it --
@@ -11001,6 +11074,7 @@ static int64_t gles_host_call_1(CPUState *cpu, uint32_t slot, uint32_t ctx,
             break;
         }
         case 0x8B8D: v.i[0] = gh.program; break;    /* CURRENT_PROGRAM */
+        case GLES_SSO_BINDING: v.i[0] = gh.pipeline_bound; break;
         case 0x8DFA: v.i[0] = 1; break;             /* SHADER_COMPILER */
         case 0x8DF9: v.i[0] = 0; break;             /* NUM_SHADER_BINARY_FORMATS */
         /* MAX_SAMPLES_APPLE: 0, so an app that asks first keeps away from multisampling; one that doesn't (Unreal
@@ -12217,6 +12291,8 @@ static void gles_group_unref(GLESGroup *group)
     if (group->glsl_source) g_hash_table_destroy(group->glsl_source);
     if (group->uloc) g_hash_table_destroy(group->uloc);
     if (group->fetch_programs) g_hash_table_destroy(group->fetch_programs);
+    if (group->sso) g_hash_table_destroy(group->sso);
+    if (group->sso_pairs) g_hash_table_destroy(group->sso_pairs);
     if (group->anisotropy) g_hash_table_destroy(group->anisotropy);
     g_free(group);
 }
@@ -12251,6 +12327,9 @@ static void gles_context_free(GLESHost *state)
     if (state->glsl_source) g_hash_table_destroy(state->glsl_source);
     if (state->uloc) g_hash_table_destroy(state->uloc);
     if (state->fetch_programs) g_hash_table_destroy(state->fetch_programs);
+    if (state->sso) g_hash_table_destroy(state->sso);
+    if (state->sso_pairs) g_hash_table_destroy(state->sso_pairs);
+    if (state->pipelines) g_hash_table_destroy(state->pipelines);
     if (state->anisotropy) g_hash_table_destroy(state->anisotropy);
     if (state->cgl) {
         gles_context_delete_objects(state);
