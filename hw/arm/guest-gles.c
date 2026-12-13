@@ -118,6 +118,13 @@ bool gles_guest_fault_pending(void)
     return !gles_guest_rw_hook && gf.pending;
 }
 
+/* A failed read ahead raises nothing: the GL thread's vCPU side read from its mirror of the array state, and the
+ * call goes on to the bridge, which reads with the real state (gles-host-queue.c.inc). */
+void gles_guest_fault_cancel(void)
+{
+    gf.pending = false;
+}
+
 /*
  * The common case: every page is in the caller's TLB as plain RAM (no MMIO,
  * dirty tracking or watchpoint flags), so the bytes are copied through the
