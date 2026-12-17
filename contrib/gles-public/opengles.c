@@ -253,6 +253,14 @@ static int fe_getUniformLocation(void *gc, unsigned p, unsigned name)
     { guest_fault_read(name, slen((const char *)(unsigned long)name) + 1);
       return (int)qc(GLES_ID_glGetUniformLocation, gc, 2, A(p, name)); }
 
+static int fe_genTextures(void *gc, unsigned n, unsigned ids)
+{
+    /* Resolve fresh writable/COW pages with real guest stores before the host
+     * writes generated names through its debug-access fault path. */
+    if (ids && n < 16 * 1024 * 1024) guest_fault_write(ids, n * sizeof(unsigned));
+    return (int)qc(GLES_ID_glGenTextures, gc, 2, A(n, ids));
+}
+
 /* The first context: hello, the hand table, and what this front end found. */
 static void fe_hello(void)
 {
@@ -272,6 +280,7 @@ static void fe_hello(void)
     fe_hand[GLES_ID_glGetUniformLocation] = (void *)fe_getUniformLocation;
     fe_hand[GLES_ID_glFenceSyncAPPLE] = (void *)fe_fenceSync;
     fe_hand[GLES_ID_glReadPixels] = (void *)fe_readPixels;
+    fe_hand[GLES_ID_glGenTextures] = (void *)fe_genTextures;
     fe_hand[GLES_ID_glIsSyncAPPLE] = (void *)fe_isSync;
     fe_hand[GLES_ID_glDeleteSyncAPPLE] = (void *)fe_deleteSync;
     fe_hand[GLES_ID_glClientWaitSyncAPPLE] = (void *)fe_clientWaitSync;
