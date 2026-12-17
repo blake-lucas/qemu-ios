@@ -207,7 +207,10 @@ def main():
             archive = subprocess.check_output(['git', 'archive', slirp_revision], cwd=slirp)
             subprocess.run(['tar', '-xf', '-', '-C', temporary], input=archive, check=True)
             for one in patches:
-                subprocess.run(['git', 'apply', '-'], cwd=temporary, input=one, check=True)
+                # TMPDIR may be inside another checkout; apply against this temporary tree, not its parent repo.
+                patch_env = os.environ.copy()
+                patch_env['GIT_CEILING_DIRECTORIES'] = str(Path(temporary).parent)
+                subprocess.run(['git', 'apply', '-'], cwd=temporary, input=one, env=patch_env, check=True)
             entries = subprocess.check_output(['git', 'ls-tree', '-r', slirp_revision], cwd=slirp, text=True).splitlines()
             for entry in entries:
                 metadata, name = entry.split('\t', 1)
