@@ -263,6 +263,7 @@ struct S5L8950State {
     DeviceState *codec;             /* the CS42L65 */
     bool camera;
     bool quiet_boot; /* omit -v in the RAM boot handoff */
+    bool skg_probe;  /* iOS 6's native SKG opt-in; defaults off */
     bool battery_probe;
     bool backlight_probe;
     bool hsic_ready_probe;
@@ -2407,6 +2408,9 @@ static void a6_init(MachineState *machine)
     qdev_prop_set_uint32(cdma, "num-channels", A6_CDMA_CHANNELS);
     qdev_prop_set_uint8(cdma, "version", 5);
     qdev_prop_set_bit(cdma, "nand-file-aes", true);
+    if (s->skg_probe) {
+        qdev_prop_set_bit(cdma, "skg-probe", true);
+    }
     if (s->audio_ports_probe) {
         qdev_prop_set_uint32(cdma, "paced-base", 0x34190000);
         qdev_prop_set_uint32(cdma, "paced-ports", 8);
@@ -2915,11 +2919,23 @@ static void a6_set_quiet_boot(Object *obj, bool value, Error **errp)
     S5L8950_MACHINE(obj)->quiet_boot = value;
 }
 
+static bool a6_get_skg_probe(Object *obj, Error **errp)
+{
+    return S5L8950_MACHINE(obj)->skg_probe;
+}
+
+static void a6_set_skg_probe(Object *obj, bool value, Error **errp)
+{
+    S5L8950_MACHINE(obj)->skg_probe = value;
+}
+
 static void a6_instance_init(Object *obj)
 {
     S5L8950State *s = S5L8950_MACHINE(obj);
     object_property_add_bool(obj, "quiet-boot", a6_get_quiet_boot,
                              a6_set_quiet_boot);
+    object_property_add_bool(obj, "skg-probe", a6_get_skg_probe,
+                             a6_set_skg_probe);
     /* These switches originally gated hardware bring-up. The normal device
      * now includes that hardware; keep the properties for compatibility with
      * older launch configurations and targeted development. */
