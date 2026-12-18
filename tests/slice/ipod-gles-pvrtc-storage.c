@@ -175,6 +175,11 @@ int main(void)
     assert(gles_immutable_texture(GL_TEXTURE_CUBE_MAP, false)->immutable_levels == 2);
     assert(gles_tex_storage_2d(cube) == -1 && gh.error == GL_INVALID_OPERATION && allocations == before_cube + 12);
     gh.error = GL_NO_ERROR;
+    bound = 16;
+    uint32_t pvrtc_cube[] = { GL_TEXTURE_CUBE_MAP, 1, PVRTC_RGB_4BPP, 8, 8 };
+    assert(gles_tex_storage_2d(pvrtc_cube) == -1 && gh.error == GL_INVALID_ENUM &&
+           allocations == before_cube + 12);
+    gh.error = GL_NO_ERROR;
     bound = 15;
     uint32_t depth[] = { GL_TEXTURE_2D, 1, 0x88f0, 64, 64 };
     assert(gles_tex_storage_2d(depth) == 0 && gh.error == GL_NO_ERROR);

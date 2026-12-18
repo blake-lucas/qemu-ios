@@ -4433,7 +4433,7 @@ static unsigned gles_texparam_nparams(uint32_t target, uint32_t pname)
     case GL_GENERATE_MIPMAP:
     /* EXT_texture_filter_anisotropic (QuartzCore sets 8x on every layer texture) and
      * APPLE_texture_max_level: the same tokens on the desktop. */
-    case 0x84FE: case 0x813D: return 1;
+    case 0x84FE: case 0x813D: case 0x912F: return 1; /* GL_TEXTURE_IMMUTABLE_FORMAT */
     default: return 0;
     }
 }
@@ -6318,6 +6318,11 @@ static int64_t gles_tex_storage_2d(const uint32_t *a)
         format = GL_RGBA; host_internal = GL_RGBA; bpp = 4; compressed = true; break;
     default:
         gles_refuse("texstorage:format:0x%x", internal);
+        return gles_reject(GL_INVALID_ENUM);
+    }
+    /* Compressed replacement metadata is currently per 2D level, not per cube face. */
+    if (compressed && target == GL_TEXTURE_CUBE_MAP) {
+        gles_refuse("texstorage:pvrtc-cube");
         return gles_reject(GL_INVALID_ENUM);
     }
     if ((uint64_t)w * h * bpp > GLES_MAX_TEX_BYTES) {
@@ -10271,11 +10276,22 @@ static int64_t gles_host_call_1(CPUState *cpu, uint32_t slot, uint32_t ctx,
         case GLES_SLOT_GET_TEX_ENVFV: glGetTexEnvfv(a[0], a[1], p.f); break;
         case GLES_SLOT_GET_TEX_ENVIV: glGetTexEnviv(a[0], a[1], p.i); break;
         case GLES_SLOT_GET_TEX_PARAMETERFV:
-            if (!gles_anisotropy_get(a[0], a[1], p.f)) glGetTexParameterfv(a[0], a[1], p.f);
+            if (a[1] == 0x912F) {
+                GLESPVRTC *storage = gles_immutable_texture(a[0], false);
+                p.f[0] = storage && storage->immutable_levels;
+            } else if (!gles_anisotropy_get(a[0], a[1], p.f)) {
+                glGetTexParameterfv(a[0], a[1], p.f);
+            }
             break;
         case GLES_SLOT_GET_TEX_PARAMETERIV:
-            if (gles_anisotropy_get(a[0], a[1], p.f)) p.i[0] = (GLint)lrintf(p.f[0]);
-            else glGetTexParameteriv(a[0], a[1], p.i);
+            if (a[1] == 0x912F) {
+                GLESPVRTC *storage = gles_immutable_texture(a[0], false);
+                p.i[0] = storage && storage->immutable_levels;
+            } else if (gles_anisotropy_get(a[0], a[1], p.f)) {
+                p.i[0] = (GLint)lrintf(p.f[0]);
+            } else {
+                glGetTexParameteriv(a[0], a[1], p.i);
+            }
             break;
         }
         return gles_guest_rw(cpu, a[2], (uint8_t *)&p, n * 4, 1) ? -1 : 0;

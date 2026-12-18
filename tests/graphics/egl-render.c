@@ -305,6 +305,8 @@ int main(void)
     glVertexAttribPointer(0,2,GL_FLOAT,GL_FALSE,0,vertices); glEnableVertexAttribArray(0); glDrawArrays(GL_TRIANGLES,0,3);
     glReadPixels(16,16,1,1,GL_RGBA,GL_UNSIGNED_BYTE,px);
     assert(glGetError()==GL_NO_ERROR && px[0]<5 && px[1]>240 && px[2]<5 && px[3]>240);
+    uint8_t triangle_rgba[4];
+    memcpy(triangle_rgba, px, sizeof(triangle_rgba));
     /* Sample the updated texture itself, including the converted monochrome channels. */
     static const struct {
         GLenum format;
@@ -389,7 +391,7 @@ int main(void)
     glDeleteFramebuffers(1, &converted_fb);
     glBindFramebuffer(GL_FRAMEBUFFER, fb2);
     fprintf(stderr, "[probe] native RGBA/ALPHA/LUMINANCE/RGB565 storage, updates and converted pixels PASS\n");
-    printf("GLES2 triangle rgba=%u,%u,%u,%u renderer=%s\n",px[0],px[1],px[2],px[3],glGetString(GL_RENDERER));
+    printf("GLES2 triangle rgba=%u,%u,%u,%u renderer=%s\n",triangle_rgba[0],triangle_rgba[1],triangle_rgba[2],triangle_rgba[3],glGetString(GL_RENDERER));
     assert(CGLSetCurrentContext(c1)==0); glReadPixels(16,16,1,1,GL_RGBA,GL_UNSIGNED_BYTE,px); assert(px[1]>240);
 #ifdef GLES_HOST_EGL_ES
     glReadPixels(16,16,1,1,GL_BGRA,GL_UNSIGNED_BYTE,px);
