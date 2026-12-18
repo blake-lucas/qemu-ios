@@ -340,9 +340,24 @@ int main(void)
         glDeleteTextures(1, &immutable_texture);
         assert(glGetError() == GL_NO_ERROR);
     }
+    GLuint rgb565_texture = 0;
+    uint16_t rgb565_texels[16 * 16];
+    for (unsigned i = 0; i < 16 * 16; i++) rgb565_texels[i] = 0xf800;
+    glGenTextures(1, &rgb565_texture);
+    glBindTexture(GL_TEXTURE_2D, rgb565_texture);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB8, 16, 16, 0, GL_RGB, GL_UNSIGNED_SHORT_5_6_5, NULL);
+    assert(glGetError() == GL_NO_ERROR);
+    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 16, 16, GL_RGB, GL_UNSIGNED_SHORT_5_6_5, rgb565_texels);
+    assert(glGetError() == GL_NO_ERROR);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, rgb565_texture, 0);
+    assert(glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE);
+    glReadPixels(0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
+    assert(glGetError() == GL_NO_ERROR && px[0] == 255 && px[1] == 0 && px[2] == 0 && px[3] == 255);
+    glDeleteTextures(1, &rgb565_texture);
     glDeleteFramebuffers(1, &converted_fb);
     glBindFramebuffer(GL_FRAMEBUFFER, fb2);
-    fprintf(stderr, "[probe] native RGBA/ALPHA/LUMINANCE storage, updates and converted pixels PASS\n");
+    fprintf(stderr, "[probe] native RGBA/ALPHA/LUMINANCE/RGB565 storage, updates and converted pixels PASS\n");
     printf("GLES2 triangle rgba=%u,%u,%u,%u renderer=%s\n",px[0],px[1],px[2],px[3],glGetString(GL_RENDERER));
     assert(CGLSetCurrentContext(c1)==0); glReadPixels(16,16,1,1,GL_RGBA,GL_UNSIGNED_BYTE,px); assert(px[1]>240);
 #ifdef GLES_HOST_EGL_ES

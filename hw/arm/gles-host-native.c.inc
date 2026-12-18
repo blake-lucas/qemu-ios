@@ -477,6 +477,8 @@ static void gles_native_tex_image(GLenum target, GLint level, GLint internal, GL
         if (copy) for (size_t i = 0; i < (size_t)w * h; i++) ((unsigned char *)copy)[i * 4 + 3] = 255;
         internal = GL_RGBA;
     } else if (internal == GL_RGBA && format == GL_RGB) internal = GL_RGB;
+    /* The shared immutable allocator uses RGB8 for desktop GL; ES pairs packed 565 data with RGB565 storage. */
+    if (internal == GL_RGB8 && format == GL_RGB && type == GL_UNSIGNED_SHORT_5_6_5) internal = GL_RGB565;
     if (!gles_native_monochrome_rgba(internal, w, h, &format, type, &copy)) return;
     internal=gles_native_rg_internal(internal,format,type);
     GLuint old=gles_native_texture_start(target);
