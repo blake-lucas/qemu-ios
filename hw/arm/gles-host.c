@@ -6239,8 +6239,11 @@ static int64_t gles_pvrtc_upload(CPUState *cpu, uint32_t target, uint32_t level,
         GLenum internal = (format == PVRTC_RGB_2BPP || format == PVRTC_RGB_4BPP) ? GL_RGB : GL_RGBA;
         glTexImage2D(target, level, internal, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, dst);
     }
-    if (gles_texture_end(target, level, (GLESPVRTCLevel){w, h, format}))
+    if (gles_texture_end(target, level, (GLESPVRTCLevel){w, h, format})) {
+        fprintf(stderr, "[gles] rejected PVRTC upload target=0x%x level=%u format=0x%x %ux%u size=%u data=0x%x replace=%u\n",
+                target, level, format, w, h, size, data, replace);
         return -1;
+    }
     if (!replace)
         gles_level_cap(target, level);
     return 0;
