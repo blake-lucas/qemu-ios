@@ -146,6 +146,15 @@ int main(void)
             assert(texture->levels[level].format == formats[i]);
         }
     }
+    static const GLenum monochrome[][2] = {
+        { 0x803c, GL_ALPHA }, { 0x8040, GL_LUMINANCE }, { 0x8045, GL_LUMINANCE_ALPHA },
+    };
+    for (unsigned i = 0; i < G_N_ELEMENTS(monochrome); i++) {
+        bound = 10 + i;
+        uint32_t args[] = { GL_TEXTURE_2D, 1, monochrome[i][0], 64, 64 };
+        assert(gles_tex_storage_2d(args) == 0 && gh.error == GL_NO_ERROR);
+        assert(host_internal[0] == GL_RGBA && host_format[0] == monochrome[i][1]);
+    }
     puts("PASS: immutable PVRTC storage allocates decoded levels and retains replacement metadata");
     return 0;
 }

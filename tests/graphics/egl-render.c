@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 #include <assert.h>
+#include <math.h>
 #include <string.h>
 #ifdef GLES_HOST_EGL_ES
 #define GL_GLEXT_PROTOTYPES 1
@@ -19,6 +20,11 @@
 #include "../../hw/arm/gles-host-egl.c.inc"
 #ifdef GLES_HOST_EGL_ES
 #include "../../hw/arm/gles-host-native.c.inc"
+/* The production host provides this for depth formats; ordinary probe textures use native_bpp directly. */
+static size_t gles_texel_bytes(uint32_t format, uint32_t type)
+{
+    return gles_native_bpp(format, type);
+}
 #endif
 
 static GLuint shader(GLenum type, const char *src)
@@ -282,6 +288,23 @@ int main(void)
     glVertexAttribPointer(0,2,GL_FLOAT,GL_FALSE,0,vertices); glEnableVertexAttribArray(0); glDrawArrays(GL_TRIANGLES,0,3);
     glReadPixels(16,16,1,1,GL_RGBA,GL_UNSIGNED_BYTE,px);
     assert(glGetError()==GL_NO_ERROR && px[0]<5 && px[1]>240 && px[2]<5 && px[3]>240);
+    /* Native texture storage followed by subimage updates, including the converted ALPHA8 font atlas. */
+    for (unsigned pass = 0; pass < 2; pass++) {
+        GLuint immutable_texture = 0;
+        GLenum internal = pass ? GL_RGBA : 0x8058, format = pass ? GL_ALPHA : GL_RGBA;
+        uint8_t texels[16 * 16] = { 0x5a };
+        glGenTextures(1, &immutable_texture);
+        glBindTexture(GL_TEXTURE_2D, immutable_texture);
+        glTexImage2D(GL_TEXTURE_2D, 0, internal, 16, 16, 0, format, GL_UNSIGNED_BYTE, NULL);
+        GLenum allocation_error = glGetError();
+        fprintf(stderr, "[probe] storage internal=0x%x format=0x%x error=0x%x\n", internal, format, allocation_error);
+        assert(allocation_error == GL_NO_ERROR);
+        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 16, 16, format, GL_UNSIGNED_BYTE, texels);
+        assert(glGetError() == GL_NO_ERROR);
+        glDeleteTextures(1, &immutable_texture);
+        assert(glGetError() == GL_NO_ERROR);
+    }
+    fprintf(stderr, "[probe] native ALPHA8/RGBA8 storage and subimage updates PASS\n");
     printf("GLES2 triangle rgba=%u,%u,%u,%u renderer=%s\n",px[0],px[1],px[2],px[3],glGetString(GL_RENDERER));
     assert(CGLSetCurrentContext(c1)==0); glReadPixels(16,16,1,1,GL_RGBA,GL_UNSIGNED_BYTE,px); assert(px[1]>240);
 #ifdef GLES_HOST_EGL_ES

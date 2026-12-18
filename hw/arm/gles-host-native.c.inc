@@ -430,6 +430,32 @@ static GLint gles_native_rg_internal(GLint internal, GLenum format, GLenum type)
     if (type == GL_FLOAT) return format == GL_RED ? GL_R32F : GL_RG32F;
     return internal;
 }
+static bool gles_native_monochrome_rgba(GLint internal, GLsizei w, GLsizei h, GLenum *format, GLenum type, void **copy)
+{
+    if (internal != GL_RGBA || type != GL_UNSIGNED_BYTE ||
+        (*format != GL_ALPHA && *format != GL_LUMINANCE && *format != GL_LUMINANCE_ALPHA)) return true;
+    unsigned char *rgba = *copy ? malloc((size_t)w * h * 4) : NULL;
+    if (*copy && !rgba) {
+        free(*copy);
+        *copy = NULL;
+        gles_native_error(GL_OUT_OF_MEMORY);
+        return false;
+    }
+    if (*copy) {
+        const unsigned char *src = *copy;
+        unsigned n = *format == GL_LUMINANCE_ALPHA ? 2 : 1;
+        for (size_t i = 0; i < (size_t)w * h; i++) {
+            unsigned char l = *format == GL_ALPHA ? 0 : src[i * n];
+            unsigned char a = *format == GL_LUMINANCE ? 255 : src[i * n + n - 1];
+            rgba[i * 4] = rgba[i * 4 + 1] = rgba[i * 4 + 2] = l;
+            rgba[i * 4 + 3] = a;
+        }
+        free(*copy);
+        *copy = rgba;
+    }
+    *format = GL_RGBA;
+    return true;
+}
 static void gles_native_tex_image(GLenum target, GLint level, GLint internal, GLsizei w, GLsizei h,
                                   GLint border, GLenum format, GLenum type, const void *pixels)
 {
@@ -451,22 +477,7 @@ static void gles_native_tex_image(GLenum target, GLint level, GLint internal, GL
         if (copy) for (size_t i = 0; i < (size_t)w * h; i++) ((unsigned char *)copy)[i * 4 + 3] = 255;
         internal = GL_RGBA;
     } else if (internal == GL_RGBA && format == GL_RGB) internal = GL_RGB;
-    else if (internal == GL_RGBA && type == GL_UNSIGNED_BYTE &&
-             (format == GL_ALPHA || format == GL_LUMINANCE || format == GL_LUMINANCE_ALPHA)) {
-        unsigned char *rgba = copy ? malloc((size_t)w * h * 4) : NULL;
-        if (copy && !rgba) { free(copy); gles_native_error(GL_OUT_OF_MEMORY); return; }
-        if (copy) {
-            const unsigned char *src = copy;
-            unsigned n = format == GL_LUMINANCE_ALPHA ? 2 : 1;
-            for (size_t i = 0; i < (size_t)w * h; i++) {
-                unsigned char l = format == GL_ALPHA ? 0 : src[i * n];
-                unsigned char a = format == GL_LUMINANCE ? 255 : src[i * n + n - 1];
-                rgba[i*4] = rgba[i*4+1] = rgba[i*4+2] = l; rgba[i*4+3] = a;
-            }
-            free(copy); copy = rgba;
-        }
-        format = GL_RGBA;
-    }
+    if (!gles_native_monochrome_rgba(internal, w, h, &format, type, &copy)) return;
     internal=gles_native_rg_internal(internal,format,type);
     GLuint old=gles_native_texture_start(target);
     GLenum native_target=gles_native_target(target);
@@ -490,10 +501,13 @@ static void gles_native_tex_sub_image(GLenum target, GLint level, GLint x, GLint
 {
     void *copy=gles_native_texels(w,h,&format,&type,pixels);
     if (pixels && !copy) { gles_native_error(w <= 0 || h <= 0 ? GL_INVALID_VALUE : GL_OUT_OF_MEMORY); return; }
+    GLenum native_target=gles_native_target(target);
+    GLESEGLLevel *stored=gles_native_level_slot(native_target,level,NULL);
+    if (stored && !gles_native_monochrome_rgba(stored->internal,w,h,&format,type,&copy)) return;
     GLuint old=gles_native_texture_start(target);
     glPixelStorei(GL_UNPACK_ALIGNMENT,1);
-    glTexSubImage2D(gles_native_target(target),level,x,y,w,h,format,type,copy);
-    gles_native_level_update(gles_native_target(target),level,x,y,w,h,format,type,copy);
+    glTexSubImage2D(native_target,level,x,y,w,h,format,type,copy);
+    gles_native_level_update(native_target,level,x,y,w,h,format,type,copy);
     glPixelStorei(GL_UNPACK_ALIGNMENT,gles_egl_current->unpack_alignment);
     gles_native_texture_finish(target,old);
     free(copy);

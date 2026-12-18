@@ -6277,9 +6277,10 @@ static int64_t gles_tex_storage_2d(const uint32_t *a)
         return gles_reject(GL_INVALID_OPERATION);
     }
     switch (internal) {
-    case 0x803c: format = GL_ALPHA; bpp = 1; break; /* ALPHA8_EXT */
-    case 0x8040: format = GL_LUMINANCE; bpp = 1; break;
-    case 0x8045: format = GL_LUMINANCE_ALPHA; bpp = 2; break;
+    /* Native ES expands these formats to RGBA while preserving their sampling semantics. */
+    case 0x803c: format = GL_ALPHA; host_internal = GL_RGBA; bpp = 1; break; /* ALPHA8_EXT */
+    case 0x8040: format = GL_LUMINANCE; host_internal = GL_RGBA; bpp = 1; break;
+    case 0x8045: format = GL_LUMINANCE_ALPHA; host_internal = GL_RGBA; bpp = 2; break;
     case 0x8229: format = GL_RED; bpp = 1; break; /* R8 */
     case 0x822b: format = GL_RG; bpp = 2; break; /* RG8 */
     case 0x8051: format = GL_RGB; bpp = 3; break;
