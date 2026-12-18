@@ -10372,6 +10372,8 @@ static int64_t gles_host_call_1(CPUState *cpu, uint32_t slot, uint32_t ctx,
                      border, fmt, gles_host_type(type), px);
         glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
         if (gles_texture_end(target, level, (GLESPVRTCLevel){0})) {
+            fprintf(stderr, "[gles] rejected glTexImage2D target=0x%x level=%u internal=0x%x %ux%u border=%u format=0x%x type=0x%x pixels=0x%x\n",
+                    target, level, ifmt, w, h, border, fmt, type, pixels);
             gles_debug_texture(target);
             return -1;
         }
