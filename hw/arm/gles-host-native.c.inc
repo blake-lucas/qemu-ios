@@ -502,9 +502,13 @@ static void gles_native_tex_sub_image(GLenum target, GLint level, GLint x, GLint
     void *copy=gles_native_texels(w,h,&format,&type,pixels);
     if (pixels && !copy) { gles_native_error(w <= 0 || h <= 0 ? GL_INVALID_VALUE : GL_OUT_OF_MEMORY); return; }
     GLenum native_target=gles_native_target(target);
-    GLESEGLLevel *stored=gles_native_level_slot(native_target,level,NULL);
-    if (stored && !gles_native_monochrome_rgba(stored->internal,w,h,&format,type,&copy)) return;
     GLuint old=gles_native_texture_start(target);
+    /* ES1 rectangles share the host 2D binding: query the target only after selecting it. */
+    GLESEGLLevel *stored=gles_native_level_slot(native_target,level,NULL);
+    if (stored && !gles_native_monochrome_rgba(stored->internal,w,h,&format,type,&copy)) {
+        gles_native_texture_finish(target,old);
+        return;
+    }
     glPixelStorei(GL_UNPACK_ALIGNMENT,1);
     glTexSubImage2D(native_target,level,x,y,w,h,format,type,copy);
     gles_native_level_update(native_target,level,x,y,w,h,format,type,copy);
