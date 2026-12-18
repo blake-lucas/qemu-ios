@@ -6316,7 +6316,11 @@ static int64_t gles_tex_storage_2d(const uint32_t *a)
         gles_texture_begin();
         glTexImage2D(target, level, host_internal, w, h, 0, format, type, NULL);
         GLESPVRTCLevel image = compressed ? (GLESPVRTCLevel){w, h, internal} : (GLESPVRTCLevel){0};
-        if (gles_texture_end(target, level, image)) return -1;
+        if (gles_texture_end(target, level, image)) {
+            fprintf(stderr, "[gles] rejected glTexStorage2D target=0x%x level=%u internal=0x%x %ux%u\n",
+                    target, level, internal, w, h);
+            return -1;
+        }
         w = MAX(w / 2, 1u); h = MAX(h / 2, 1u);
     }
     glTexParameteri(target, GL_TEXTURE_MAX_LEVEL, levels - 1);
@@ -10482,6 +10486,8 @@ static int64_t gles_host_call_1(CPUState *cpu, uint32_t slot, uint32_t ctx,
         glTexSubImage2D(target, level, xoff, yoff, w, h, fmt, gles_host_type(type), px);
         glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
         if (gles_texture_end(target, level, (GLESPVRTCLevel){0})) {
+            fprintf(stderr, "[gles] rejected glTexSubImage2D target=0x%x level=%u offset=%d,%d %ux%u format=0x%x type=0x%x pixels=0x%x\n",
+                    target, level, xoff, yoff, w, h, fmt, type, pixels);
             gles_debug_texture(target);
             return -1;
         }
