@@ -6295,7 +6295,8 @@ static int64_t gles_tex_storage_2d(const uint32_t *a)
     case 0x8814: format = GL_RGBA; type = GL_FLOAT; bpp = 16; break;
     case PVRTC_RGB_2BPP:
     case PVRTC_RGB_4BPP:
-        format = GL_RGB; host_internal = GL_RGB; bpp = 4; compressed = true; break;
+        /* Decoded replacements are RGBA. Native ES uses that to select opaque RGBA storage. */
+        format = GL_RGBA; host_internal = GL_RGB; bpp = 4; compressed = true; break;
     case PVRTC_RGBA_2BPP:
     case PVRTC_RGBA_4BPP:
         format = GL_RGBA; host_internal = GL_RGBA; bpp = 4; compressed = true; break;

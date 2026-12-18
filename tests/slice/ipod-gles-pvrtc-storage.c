@@ -137,8 +137,9 @@ int main(void)
         for (unsigned level = 0; level < 4; level++) {
             unsigned width = 8 >> level;
             assert(host_width[level] == (GLsizei)width && host_height[level] == (GLsizei)width);
-            assert(host_format[level] == ((formats[i] == PVRTC_RGB_4BPP || formats[i] == PVRTC_RGB_2BPP) ? GL_RGB : GL_RGBA));
-            assert(host_internal[level] == (GLint)host_format[level]);
+            assert(host_format[level] == GL_RGBA);
+            assert(host_internal[level] == (GLint)((formats[i] == PVRTC_RGB_4BPP || formats[i] == PVRTC_RGB_2BPP) ?
+                                                    GL_RGB : GL_RGBA));
             assert(host_type[level] == GL_UNSIGNED_BYTE);
             assert(texture->levels[level].width == width);
             assert(texture->levels[level].height == width);
