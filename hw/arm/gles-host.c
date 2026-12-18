@@ -6092,13 +6092,8 @@ static void gles_trace_matrix_op(const char *op, uint32_t arg)
 /* The native texture contains decoded RGBA, so retain the original compressed
  * format and dimensions for full-image replacement validation. Named textures
  * share this metadata with their native sharegroup; texture zero is per context. */
-static GLESPVRTC *gles_pvrtc_texture(bool create)
+static GLESPVRTC *gles_pvrtc_named_texture(GLint name, bool create)
 {
-    GLint name = 0;
-    glGetIntegerv(GL_TEXTURE_BINDING_2D, &name);
-    if (!name) {
-        return &gh.default_pvrtc;
-    }
     if (!gh.pvrtc) {
         if (!create) return NULL;
         gh.pvrtc = g_hash_table_new_full(g_direct_hash, g_direct_equal, NULL, g_free);
@@ -6109,6 +6104,25 @@ static GLESPVRTC *gles_pvrtc_texture(bool create)
         g_hash_table_insert(gh.pvrtc, GUINT_TO_POINTER(name), texture);
     }
     return texture;
+}
+
+static GLESPVRTC *gles_pvrtc_texture(bool create)
+{
+    GLint name = 0;
+    glGetIntegerv(GL_TEXTURE_BINDING_2D, &name);
+    return name ? gles_pvrtc_named_texture(name, create) : &gh.default_pvrtc;
+}
+
+static GLESPVRTC *gles_immutable_texture(GLenum target, bool create)
+{
+    if (target >= GL_TEXTURE_CUBE_MAP_POSITIVE_X && target <= GL_TEXTURE_CUBE_MAP_NEGATIVE_Z) {
+        target = GL_TEXTURE_CUBE_MAP;
+    }
+    if (target == GL_TEXTURE_2D) return gles_pvrtc_texture(create);
+    if (target != GL_TEXTURE_CUBE_MAP) return NULL;
+    GLint name = 0;
+    glGetIntegerv(GL_TEXTURE_BINDING_CUBE_MAP, &name);
+    return name ? gles_pvrtc_named_texture(name, create) : NULL;
 }
 
 /* Preserve older GL errors while detecting whether this mutation succeeded. */
@@ -6149,7 +6163,7 @@ static int64_t gles_generate_mipmap(uint32_t target)
     gles_texture_begin();
     /* The level-0 upload capped MAX_LEVEL at 0 (gles_level_cap); GL generates and samples no level past the cap,
      * so lift it to GL's default: the chain this makes is complete. */
-    GLESPVRTC *storage = target == GL_TEXTURE_2D ? gles_pvrtc_texture(false) : NULL;
+    GLESPVRTC *storage = gles_immutable_texture(target, false);
     glTexParameteri(target, GL_TEXTURE_MAX_LEVEL,
                     storage && storage->immutable_levels ? storage->immutable_levels - 1 : 1000);
     glGenerateMipmapEXT(target);
@@ -6263,7 +6277,7 @@ static int64_t gles_tex_storage_2d(const uint32_t *a)
     GLenum format, type = GL_UNSIGNED_BYTE, host_internal = internal;
     unsigned bpp;
     bool compressed = false;
-    if (target != GL_TEXTURE_2D) return gles_reject(GL_INVALID_ENUM);
+    if (target != GL_TEXTURE_2D && target != GL_TEXTURE_CUBE_MAP) return gles_reject(GL_INVALID_ENUM);
     if (!levels || (int32_t)levels < 0 || !w || !h || w > 4096 || h > 4096) {
         return gles_reject(GL_INVALID_VALUE);
     }
@@ -6271,8 +6285,8 @@ static int64_t gles_tex_storage_2d(const uint32_t *a)
     for (unsigned n = MAX(w, h); n > 1; n >>= 1) max_levels++;
     if (levels > max_levels) return gles_reject(GL_INVALID_OPERATION);
     GLint name = 0;
-    glGetIntegerv(GL_TEXTURE_BINDING_2D, &name);
-    GLESPVRTC *texture = gles_pvrtc_texture(false);
+    glGetIntegerv(target == GL_TEXTURE_CUBE_MAP ? GL_TEXTURE_BINDING_CUBE_MAP : GL_TEXTURE_BINDING_2D, &name);
+    GLESPVRTC *texture = gles_immutable_texture(target, false);
     if (!name || (texture && texture->immutable_levels)) {
         return gles_reject(GL_INVALID_OPERATION);
     }
@@ -6290,6 +6304,7 @@ static int64_t gles_tex_storage_2d(const uint32_t *a)
         type = GL_UNSIGNED_SHORT_5_6_5; bpp = 2; break;
     case 0x8056: format = GL_RGBA; type = GL_UNSIGNED_SHORT_4_4_4_4; bpp = 2; break;
     case 0x8057: format = GL_RGBA; type = GL_UNSIGNED_SHORT_5_5_5_1; bpp = 2; break;
+    case 0x88f0: format = GL_DEPTH_STENCIL; type = GL_UNSIGNED_INT_24_8; bpp = 4; break;
     case 0x881b: format = GL_RGB; type = gles_host_type(0x8d61); bpp = 6; break;
     case 0x881a: format = GL_RGBA; type = gles_host_type(0x8d61); bpp = 8; break;
     case 0x8815: format = GL_RGB; type = GL_FLOAT; bpp = 12; break;
@@ -6308,24 +6323,28 @@ static int64_t gles_tex_storage_2d(const uint32_t *a)
     if ((uint64_t)w * h * bpp > GLES_MAX_TEX_BYTES) {
         return gles_reject(GL_OUT_OF_MEMORY);
     }
+    unsigned faces = target == GL_TEXTURE_CUBE_MAP ? 6 : 1;
     for (unsigned level = 0; level < levels; level++) {
         uint64_t bytes = (uint64_t)w * h * bpp;
-        if (!gles_charge_texture(target, level, bytes)) {
-            return gles_reject(GL_OUT_OF_MEMORY);
-        }
-        /* No client data: unpack row-byte settings cannot affect allocation. */
-        gles_texture_begin();
-        glTexImage2D(target, level, host_internal, w, h, 0, format, type, NULL);
-        GLESPVRTCLevel image = compressed ? (GLESPVRTCLevel){w, h, internal} : (GLESPVRTCLevel){0};
-        if (gles_texture_end(target, level, image)) {
-            fprintf(stderr, "[gles] rejected glTexStorage2D target=0x%x level=%u internal=0x%x %ux%u\n",
-                    target, level, internal, w, h);
-            return -1;
+        for (unsigned face = 0; face < faces; face++) {
+            GLenum image_target = faces == 6 ? GL_TEXTURE_CUBE_MAP_POSITIVE_X + face : target;
+            if (!gles_charge_texture(image_target, level, bytes)) {
+                return gles_reject(GL_OUT_OF_MEMORY);
+            }
+            /* No client data: unpack row-byte settings cannot affect allocation. */
+            gles_texture_begin();
+            glTexImage2D(image_target, level, host_internal, w, h, 0, format, type, NULL);
+            GLESPVRTCLevel image = compressed ? (GLESPVRTCLevel){w, h, internal} : (GLESPVRTCLevel){0};
+            if (gles_texture_end(image_target, level, image)) {
+                fprintf(stderr, "[gles] rejected glTexStorage2D target=0x%x level=%u internal=0x%x %ux%u\n",
+                        image_target, level, internal, w, h);
+                return -1;
+            }
         }
         w = MAX(w / 2, 1u); h = MAX(h / 2, 1u);
     }
     glTexParameteri(target, GL_TEXTURE_MAX_LEVEL, levels - 1);
-    gles_pvrtc_texture(true)->immutable_levels = levels;
+    gles_immutable_texture(target, true)->immutable_levels = levels;
     return 0;
 }
 
@@ -10327,7 +10346,7 @@ static int64_t gles_host_call_1(CPUState *cpu, uint32_t slot, uint32_t ctx,
         uint32_t target = a[0], level = a[1], ifmt = a[2];
         uint32_t w = a[3], h = a[4], border = a[5];
         uint32_t fmt = a[6], type = a[7], pixels = a[8];
-        GLESPVRTC *storage = target == GL_TEXTURE_2D ? gles_pvrtc_texture(false) : NULL;
+        GLESPVRTC *storage = gles_immutable_texture(target, false);
         if (storage && storage->immutable_levels) return gles_reject(GL_INVALID_OPERATION);
         size_t bpp = gles_texel_bytes(fmt, type), n;
         const uint8_t *px = NULL;   /* borrowed: points into gh.txbuf */
@@ -10496,7 +10515,7 @@ static int64_t gles_host_call_1(CPUState *cpu, uint32_t slot, uint32_t ctx,
     }
 
     case GLES_SLOT_COMPRESSED_TEX_IMAGE_2D: {
-        GLESPVRTC *storage = a[0] == GL_TEXTURE_2D ? gles_pvrtc_texture(false) : NULL;
+        GLESPVRTC *storage = gles_immutable_texture(a[0], false);
         if (storage && storage->immutable_levels) return gles_reject(GL_INVALID_OPERATION);
         /* target, level, internalformat, width, height, border, imageSize,
          * data -- eight arguments, so they arrive spilled. */
@@ -11674,10 +11693,8 @@ static int64_t gles_host_call_1(CPUState *cpu, uint32_t slot, uint32_t ctx,
 
     case GLES_SLOT_COPY_TEX_IMAGE_2D:
         gh.fb_dirty = true;     /* as glTexStorage2D */
-        if (a[0] == GL_TEXTURE_2D) {
-            GLESPVRTC *storage = gles_pvrtc_texture(false);
-            if (storage && storage->immutable_levels) return gles_reject(GL_INVALID_OPERATION);
-        }
+        GLESPVRTC *storage = gles_immutable_texture(a[0], false);
+        if (storage && storage->immutable_levels) return gles_reject(GL_INVALID_OPERATION);
         /* target, level, internalformat, x, y, w, h, border.
          * This is how an app builds a texture out of what it just drew, and
          * dropping it left the texture with no storage at all -- which an FBO

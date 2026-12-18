@@ -354,6 +354,37 @@ int main(void)
     assert(glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE);
     glReadPixels(0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
     assert(glGetError() == GL_NO_ERROR && px[0] == 255 && px[1] == 0 && px[2] == 0 && px[3] == 255);
+    GLuint depth_texture = 0;
+    glGenTextures(1, &depth_texture);
+    glBindTexture(GL_TEXTURE_2D, depth_texture);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH24_STENCIL8, 16, 16, 0, GL_DEPTH_STENCIL, GL_UNSIGNED_INT_24_8, NULL);
+    assert(glGetError() == GL_NO_ERROR);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, depth_texture, 0);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_STENCIL_ATTACHMENT, GL_TEXTURE_2D, depth_texture, 0);
+    assert(glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE);
+    glClearDepthf(0.25f);
+    glClearStencil(0);
+    glClear(GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
+    assert(glGetError() == GL_NO_ERROR);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, 0, 0);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_STENCIL_ATTACHMENT, GL_TEXTURE_2D, 0, 0);
+    glDeleteTextures(1, &depth_texture);
+    GLuint cube_texture = 0;
+    const uint8_t cube_red[4] = { 255, 0, 0, 255 };
+    glGenTextures(1, &cube_texture);
+    glBindTexture(GL_TEXTURE_CUBE_MAP, cube_texture);
+    for (unsigned face = 0; face < 6; face++) {
+        GLenum target = GL_TEXTURE_CUBE_MAP_POSITIVE_X + face;
+        glTexImage2D(target, 0, GL_RGBA, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+        assert(glGetError() == GL_NO_ERROR);
+        glTexSubImage2D(target, 0, 0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, cube_red);
+        assert(glGetError() == GL_NO_ERROR);
+    }
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_CUBE_MAP_POSITIVE_X, cube_texture, 0);
+    assert(glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE);
+    glReadPixels(0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
+    assert(glGetError() == GL_NO_ERROR && memcmp(px, cube_red, 4) == 0);
+    glDeleteTextures(1, &cube_texture);
     glDeleteTextures(1, &rgb565_texture);
     glDeleteFramebuffers(1, &converted_fb);
     glBindFramebuffer(GL_FRAMEBUFFER, fb2);

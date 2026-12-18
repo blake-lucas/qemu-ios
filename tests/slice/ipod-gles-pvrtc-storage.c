@@ -3,7 +3,7 @@
  *
  * SLICE:types hw/arm/gles-host.c range } GLESSurface; | typedef struct {\n#if
  * SLICE hw/arm/gles-host.c define (PVRTC_.*|GLES_MAX_TEX_BYTES)
- * SLICE hw/arm/gles-host.c fn gles_pvrtc_texture gles_texture_begin gles_texture_end gles_tex_storage_2d
+ * SLICE hw/arm/gles-host.c fn gles_pvrtc_named_texture gles_pvrtc_texture gles_immutable_texture gles_texture_begin gles_texture_end gles_tex_storage_2d
  * PKG glib-2.0
  */
 #include <assert.h>
@@ -24,12 +24,18 @@ typedef uint8_t GLboolean;
 #define GL_INVALID_OPERATION 0x0502
 #define GL_OUT_OF_MEMORY 0x0505
 #define GL_TEXTURE_2D 0x0DE1
+#define GL_TEXTURE_CUBE_MAP 0x8513
+#define GL_TEXTURE_CUBE_MAP_POSITIVE_X 0x8515
+#define GL_TEXTURE_CUBE_MAP_NEGATIVE_Z 0x851A
 #define GL_TEXTURE_BINDING_2D 0x8069
+#define GL_TEXTURE_BINDING_CUBE_MAP 0x8514
 #define GL_TEXTURE_MAX_LEVEL 0x813D
 #define GL_UNSIGNED_BYTE 0x1401
 #define GL_UNSIGNED_SHORT_4_4_4_4 0x8033
 #define GL_UNSIGNED_SHORT_5_5_5_1 0x8034
 #define GL_UNSIGNED_SHORT_5_6_5 0x8363
+#define GL_UNSIGNED_INT_24_8 0x84FA
+#define GL_DEPTH_STENCIL 0x84F9
 #define GL_FLOAT 0x1406
 #define GL_ALPHA 0x1906
 #define GL_RGB 0x1907
@@ -73,14 +79,15 @@ static GLenum glGetError(void)
 }
 static void glGetIntegerv(GLenum pname, GLint *value)
 {
-    assert(pname == GL_TEXTURE_BINDING_2D);
+    assert(pname == GL_TEXTURE_BINDING_2D || pname == GL_TEXTURE_BINDING_CUBE_MAP);
     *value = bound;
 }
 static void glTexImage2D(GLenum target, GLint level, GLint internal, GLsizei width,
                          GLsizei height, GLint border, GLenum format, GLenum type,
                          const void *pixels)
 {
-    assert(target == GL_TEXTURE_2D && level >= 0 && level < 13 && !border && !pixels);
+    assert((target == GL_TEXTURE_2D || (target >= GL_TEXTURE_CUBE_MAP_POSITIVE_X &&
+            target <= GL_TEXTURE_CUBE_MAP_NEGATIVE_Z)) && level >= 0 && level < 13 && !border && !pixels);
     allocations++;
     host_internal[level] = internal;
     host_format[level] = format;
@@ -90,7 +97,7 @@ static void glTexImage2D(GLenum target, GLint level, GLint internal, GLsizei wid
 }
 static void glTexParameteri(GLenum target, GLenum pname, GLint value)
 {
-    assert(target == GL_TEXTURE_2D && pname == GL_TEXTURE_MAX_LEVEL);
+    assert((target == GL_TEXTURE_2D || target == GL_TEXTURE_CUBE_MAP) && pname == GL_TEXTURE_MAX_LEVEL);
     max_level = value;
 }
 static int64_t gles_reject(GLenum error)
@@ -160,6 +167,19 @@ int main(void)
         assert(host_internal[0] == GL_RGBA && host_format[0] == monochrome[i][1]);
         assert(charged[0] == 64 * 64 * 4);
     }
+    bound = 14;
+    unsigned before_cube = allocations;
+    uint32_t cube[] = { GL_TEXTURE_CUBE_MAP, 2, GL_RGBA8, 4, 4 };
+    assert(gles_tex_storage_2d(cube) == 0 && gh.error == GL_NO_ERROR);
+    assert(allocations == before_cube + 12 && max_level == 1);
+    assert(gles_immutable_texture(GL_TEXTURE_CUBE_MAP, false)->immutable_levels == 2);
+    assert(gles_tex_storage_2d(cube) == -1 && gh.error == GL_INVALID_OPERATION && allocations == before_cube + 12);
+    gh.error = GL_NO_ERROR;
+    bound = 15;
+    uint32_t depth[] = { GL_TEXTURE_2D, 1, 0x88f0, 64, 64 };
+    assert(gles_tex_storage_2d(depth) == 0 && gh.error == GL_NO_ERROR);
+    assert(host_internal[0] == 0x88f0 && host_format[0] == GL_DEPTH_STENCIL &&
+           host_type[0] == GL_UNSIGNED_INT_24_8 && charged[0] == 64 * 64 * 4);
     charge_budget = 0;
     bound = 20;
     unsigned before = allocations;
