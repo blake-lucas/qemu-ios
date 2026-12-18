@@ -1,7 +1,7 @@
 /* The host GL bridge's own platform block, constants, types, GLESHost and refusals, cut from hw/arm/gles-host.c,
  * so a check compiles against the real layout. A check that includes this carries these directives:
  *
- *   SLICE:gles-prelude hw/arm/gles-host.c range #include <TargetConditionals.h> | /* Old guest engines retain
+ *   SLICE:gles-prelude hw/arm/gles-host.c range #ifdef __APPLE__ | /* Old guest engines retain
  *   SLICE:gles-refusals hw/arm/gles-host.c range /* ---------------------------------------------------------------- refusals | /* Only expose formats our decoder accepts
  *   CFLAGS -I$ROOT/include -Wno-pointer-to-int-cast -Wno-pointer-bool-conversion -framework OpenGL -framework VideoToolbox -framework CoreVideo -framework CoreMedia -framework CoreFoundation
  *   PKG glib-2.0
@@ -23,6 +23,8 @@
 #include <stdlib.h>
 #include <string.h>
 typedef struct CPUState CPUState;
+typedef int QemuSpin;
+#define QEMU_LOCK_GUARD(l) ((void)0)
 typedef uint64_t vaddr;
 typedef uint64_t hwaddr;
 typedef uint64_t ram_addr_t;
