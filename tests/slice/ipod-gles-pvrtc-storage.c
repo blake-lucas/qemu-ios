@@ -61,6 +61,8 @@ static GLenum host_error;
 static unsigned allocations;
 static GLenum host_internal[13], host_format[13], host_type[13];
 static GLsizei host_width[13], host_height[13];
+static uint64_t charged[13];
+static int64_t charge_budget = -1;
 static GLint max_level = -1;
 
 static GLenum glGetError(void)
@@ -106,8 +108,9 @@ static bool gles_charge(GHashTable *table, gpointer key, uint64_t bytes, uint64_
 }
 static bool gles_charge_texture(uint32_t target, uint32_t level, uint64_t bytes)
 {
+    charged[level] = bytes;
     gles_tex_charge.table = NULL;
-    return true;
+    return charge_budget < 0 || bytes <= (uint64_t)charge_budget;
 }
 static void gles_surface_forget(GLenum target)
 {
@@ -141,6 +144,7 @@ int main(void)
             assert(host_internal[level] == (GLint)((formats[i] == PVRTC_RGB_4BPP || formats[i] == PVRTC_RGB_2BPP) ?
                                                     GL_RGB : GL_RGBA));
             assert(host_type[level] == GL_UNSIGNED_BYTE);
+            assert(charged[level] == (uint64_t)width * width * 4);
             assert(texture->levels[level].width == width);
             assert(texture->levels[level].height == width);
             assert(texture->levels[level].format == formats[i]);
@@ -154,7 +158,14 @@ int main(void)
         uint32_t args[] = { GL_TEXTURE_2D, 1, monochrome[i][0], 64, 64 };
         assert(gles_tex_storage_2d(args) == 0 && gh.error == GL_NO_ERROR);
         assert(host_internal[0] == GL_RGBA && host_format[0] == monochrome[i][1]);
+        assert(charged[0] == 64 * 64 * 4);
     }
+    charge_budget = 0;
+    bound = 20;
+    unsigned before = allocations;
+    uint32_t refused[] = { GL_TEXTURE_2D, 1, 0x803c, 64, 64 };
+    assert(gles_tex_storage_2d(refused) == -1 && gh.error == GL_OUT_OF_MEMORY);
+    assert(allocations == before);
     puts("PASS: immutable PVRTC storage allocates decoded levels and retains replacement metadata");
     return 0;
 }
