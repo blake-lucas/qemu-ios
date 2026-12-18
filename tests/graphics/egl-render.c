@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 #include <assert.h>
+#include <math.h>
 #include <string.h>
 #ifdef GLES_HOST_EGL_ES
 #define GL_GLEXT_PROTOTYPES 1
@@ -19,6 +20,11 @@
 #include "../../hw/arm/gles-host-egl.c.inc"
 #ifdef GLES_HOST_EGL_ES
 #include "../../hw/arm/gles-host-native.c.inc"
+/* The production host provides this for depth formats; ordinary probe textures use native_bpp directly. */
+static size_t gles_texel_bytes(uint32_t format, uint32_t type)
+{
+    return gles_native_bpp(format, type);
+}
 #endif
 
 static GLuint shader(GLenum type, const char *src)
@@ -207,6 +213,23 @@ int main(void)
     glGetIntegerv(GL_TEXTURE_BINDING_2D,&binding_2d);
     assert(binding_rect==43 && binding_2d==0x40000001u && glGetError()==GL_NO_ERROR);
     fprintf(stderr,"[probe] rectangle pixel coordinates, matrix order, immutable targets and separate bindings/enables PASS\n");
+    /* Selecting a rectangle for an update must query its own format, not the ordinary 2D texture sharing the host slot. */
+    GLuint mixed_2d = 0, mixed_rectangle = 0;
+    glGenTextures(1, &mixed_2d);
+    glBindTexture(GL_TEXTURE_2D, mixed_2d);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+    glGenTextures(1, &mixed_rectangle);
+    glBindTexture(GL_TEXTURE_RECTANGLE_ARB, mixed_rectangle);
+    glTexImage2D(GL_TEXTURE_RECTANGLE_ARB, 0, GL_ALPHA, 1, 1, 0, GL_ALPHA, GL_UNSIGNED_BYTE, NULL);
+    glBindTexture(GL_TEXTURE_2D, mixed_2d);
+    uint8_t alpha = 0x5a;
+    glTexSubImage2D(GL_TEXTURE_RECTANGLE_ARB, 0, 0, 0, 1, 1, GL_ALPHA, GL_UNSIGNED_BYTE, &alpha);
+    assert(glGetError() == GL_NO_ERROR);
+    glDeleteTextures(1, &mixed_2d);
+    glDeleteTextures(1, &mixed_rectangle);
+    glBindTexture(GL_TEXTURE_2D, 0x40000001u);
+    glBindTexture(GL_TEXTURE_RECTANGLE_ARB, 43);
+    fprintf(stderr,"[probe] mixed ordinary/rectangle subimage uses the selected object's format PASS\n");
     /* Name reuse must preserve the old object in sibling bindings and unbound
      * framebuffer attachments; native aliases remain invisible to the guest. */
     fprintf(stderr,"[probe] lifetime: create retained FBO\n");
@@ -282,7 +305,93 @@ int main(void)
     glVertexAttribPointer(0,2,GL_FLOAT,GL_FALSE,0,vertices); glEnableVertexAttribArray(0); glDrawArrays(GL_TRIANGLES,0,3);
     glReadPixels(16,16,1,1,GL_RGBA,GL_UNSIGNED_BYTE,px);
     assert(glGetError()==GL_NO_ERROR && px[0]<5 && px[1]>240 && px[2]<5 && px[3]>240);
-    printf("GLES2 triangle rgba=%u,%u,%u,%u renderer=%s\n",px[0],px[1],px[2],px[3],glGetString(GL_RENDERER));
+    uint8_t triangle_rgba[4];
+    memcpy(triangle_rgba, px, sizeof(triangle_rgba));
+    /* Sample the updated texture itself, including the converted monochrome channels. */
+    static const struct {
+        GLenum format;
+        unsigned bpp;
+        uint8_t input[4], expected[4];
+    } converted[] = {
+        { GL_RGBA, 4, { 0x12, 0x34, 0x56, 0x78 }, { 0x12, 0x34, 0x56, 0x78 } },
+        { GL_ALPHA, 1, { 0x5a }, { 0, 0, 0, 0x5a } },
+        { GL_LUMINANCE, 1, { 0x40 }, { 0x40, 0x40, 0x40, 0xff } },
+        { GL_LUMINANCE_ALPHA, 2, { 0x40, 0x80 }, { 0x40, 0x40, 0x40, 0x80 } },
+    };
+    GLuint converted_fb;
+    glGenFramebuffers(1, &converted_fb);
+    glBindFramebuffer(GL_FRAMEBUFFER, converted_fb);
+    for (unsigned pass = 0; pass < sizeof(converted) / sizeof(converted[0]); pass++) {
+        GLuint immutable_texture = 0;
+        uint8_t texels[16 * 16 * 4] = { 0 };
+        memcpy(texels, converted[pass].input, converted[pass].bpp);
+        glGenTextures(1, &immutable_texture);
+        glBindTexture(GL_TEXTURE_2D, immutable_texture);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 16, 16, 0, converted[pass].format, GL_UNSIGNED_BYTE, NULL);
+        GLenum allocation_error = glGetError();
+        fprintf(stderr, "[probe] storage format=0x%x error=0x%x\n", converted[pass].format, allocation_error);
+        assert(allocation_error == GL_NO_ERROR);
+        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 16, 16, converted[pass].format, GL_UNSIGNED_BYTE, texels);
+        assert(glGetError() == GL_NO_ERROR);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, immutable_texture, 0);
+        assert(glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE);
+        uint8_t actual[4] = { 0 };
+        glReadPixels(0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, actual);
+        assert(glGetError() == GL_NO_ERROR && memcmp(actual, converted[pass].expected, 4) == 0);
+        glDeleteTextures(1, &immutable_texture);
+        assert(glGetError() == GL_NO_ERROR);
+    }
+    GLuint rgb565_texture = 0;
+    uint16_t rgb565_texels[16 * 16];
+    for (unsigned i = 0; i < 16 * 16; i++) rgb565_texels[i] = 0xf800;
+    glGenTextures(1, &rgb565_texture);
+    glBindTexture(GL_TEXTURE_2D, rgb565_texture);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB8, 16, 16, 0, GL_RGB, GL_UNSIGNED_SHORT_5_6_5, NULL);
+    assert(glGetError() == GL_NO_ERROR);
+    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 16, 16, GL_RGB, GL_UNSIGNED_SHORT_5_6_5, rgb565_texels);
+    assert(glGetError() == GL_NO_ERROR);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, rgb565_texture, 0);
+    assert(glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE);
+    glReadPixels(0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
+    assert(glGetError() == GL_NO_ERROR && px[0] == 255 && px[1] == 0 && px[2] == 0 && px[3] == 255);
+    GLuint depth_texture = 0;
+    glGenTextures(1, &depth_texture);
+    glBindTexture(GL_TEXTURE_2D, depth_texture);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH24_STENCIL8, 16, 16, 0, GL_DEPTH_STENCIL, GL_UNSIGNED_INT_24_8, NULL);
+    assert(glGetError() == GL_NO_ERROR);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, depth_texture, 0);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_STENCIL_ATTACHMENT, GL_TEXTURE_2D, depth_texture, 0);
+    assert(glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE);
+    glClearDepthf(0.25f);
+    glClearStencil(0);
+    glClear(GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
+    assert(glGetError() == GL_NO_ERROR);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, 0, 0);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_STENCIL_ATTACHMENT, GL_TEXTURE_2D, 0, 0);
+    glDeleteTextures(1, &depth_texture);
+    GLuint cube_texture = 0;
+    const uint8_t cube_red[4] = { 255, 0, 0, 255 };
+    glGenTextures(1, &cube_texture);
+    glBindTexture(GL_TEXTURE_CUBE_MAP, cube_texture);
+    for (unsigned face = 0; face < 6; face++) {
+        GLenum target = GL_TEXTURE_CUBE_MAP_POSITIVE_X + face;
+        glTexImage2D(target, 0, GL_RGBA, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+        assert(glGetError() == GL_NO_ERROR);
+        glTexSubImage2D(target, 0, 0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, cube_red);
+        assert(glGetError() == GL_NO_ERROR);
+    }
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_CUBE_MAP_POSITIVE_X, cube_texture, 0);
+    assert(glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE);
+    glReadPixels(0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
+    assert(glGetError() == GL_NO_ERROR && memcmp(px, cube_red, 4) == 0);
+    glDeleteTextures(1, &cube_texture);
+    glDeleteTextures(1, &rgb565_texture);
+    glDeleteFramebuffers(1, &converted_fb);
+    glBindFramebuffer(GL_FRAMEBUFFER, fb2);
+    fprintf(stderr, "[probe] native RGBA/ALPHA/LUMINANCE/RGB565 storage, updates and converted pixels PASS\n");
+    printf("GLES2 triangle rgba=%u,%u,%u,%u renderer=%s\n",triangle_rgba[0],triangle_rgba[1],triangle_rgba[2],triangle_rgba[3],glGetString(GL_RENDERER));
     assert(CGLSetCurrentContext(c1)==0); glReadPixels(16,16,1,1,GL_RGBA,GL_UNSIGNED_BYTE,px); assert(px[1]>240);
 #ifdef GLES_HOST_EGL_ES
     glReadPixels(16,16,1,1,GL_BGRA,GL_UNSIGNED_BYTE,px);

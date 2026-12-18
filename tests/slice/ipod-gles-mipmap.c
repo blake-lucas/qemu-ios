@@ -6,12 +6,12 @@
  * of red and blue columns drawn into one pixel with a mipmapping filter read level 0's first texel (blue) where the
  * device reads the 1x1 level (purple). GL_GENERATE_MIPMAP was not affected; its cases guard it.
  *
- * SLICE:gles-prelude hw/arm/gles-host.c range #include <TargetConditionals.h> | /* Old guest engines retain
+ * SLICE:gles-prelude hw/arm/gles-host.c range #ifdef __APPLE__ | /* Old guest engines retain
  * SLICE:gles-refusals hw/arm/gles-host.c range /* ---------------------------------------------------------------- refusals | /* Only expose formats our decoder accepts
  * SLICE hw/arm/gles-host.c range /* ---------------------------------------------------------- GPU memory | /*\n * Profiling and strictness
  * SLICE hw/arm/gles-host.c range /* The ES half-float type | /* ---------------------------------------------------------------- refusals
  * SLICE hw/arm/gles-host.c range static const uint8_t *gles_zeroed( | /*\n * Report a draw the host rejected
- * SLICE hw/arm/gles-host.c range static GLESPVRTC *gles_pvrtc_texture( | static int64_t gles_pvrtc_upload(
+ * SLICE hw/arm/gles-host.c range static GLESPVRTC *gles_pvrtc_named_texture( | static int64_t gles_pvrtc_upload(
  * SLICE hw/arm/gles-host.c fn gles_texture_object gles_texparam_nparams gles_tex_storage_2d
  * SLICE:cases hw/arm/gles-host.c range case GLES_SLOT_TEX_IMAGE_2D: { | case GLES_SLOT_TEX_SUB_IMAGE_2D: {
  * CFLAGS -I$ROOT/include -Wno-pointer-to-int-cast -Wno-pointer-bool-conversion -framework OpenGL -framework VideoToolbox -framework CoreVideo -framework CoreMedia -framework CoreFoundation

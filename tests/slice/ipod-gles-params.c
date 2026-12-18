@@ -1,9 +1,11 @@
 /* Actual CGL parameter queries and setters, exact guest bounds and enum rejection.
  *
- * SLICE:gles-prelude hw/arm/gles-host.c range #include <TargetConditionals.h> | /* Old guest engines retain
+ * SLICE:gles-prelude hw/arm/gles-host.c range #ifdef __APPLE__ | /* Old guest engines retain
  * SLICE:gles-refusals hw/arm/gles-host.c range /* ---------------------------------------------------------------- refusals | /* Only expose formats our decoder accepts
- * SLICE hw/arm/gles-host.c fn gles_reject gles_f gles_fetch_params gles_light_nparams gles_material_nparams gles_texenv_nparams gles_texparam_nparams
+ * SLICE hw/arm/gles-host.c fn gles_reject gles_f gles_fetch_params gles_light_nparams gles_material_nparams gles_texenv_nparams gles_texparam_nparams gles_pvrtc_named_texture gles_pvrtc_texture gles_immutable_texture gles_anisotropy_kept_on gles_anisotropy_kept gles_anisotropy_table gles_anisotropy_texture gles_anisotropy_set gles_anisotropy_get gles_pname_is_enum gles_x gles_xparam gles_fetch_xparams gles_write_xparams
  * SLICE:cases hw/arm/gles-host.c range case GLES_SLOT_GET_LIGHTFV: | case GLES_SLOT_TEX_PARAMETERI:
+ * SLICE:cases hw/arm/gles-host.c range case 800: { | case 766: {
+ * SLICE:cases hw/arm/gles-host.c range case 777: case 778: case 779: case 780: { | #if !defined(GLES_HOST_EAGL) || defined(GLES_HOST_EGL_ES)
  * SLICE:cases hw/arm/gles-host.c range case GLES_SLOT_LIGHTFV: { | case GLES_SLOT_MATERIALF:
  * SLICE:cases hw/arm/gles-host.c range case GLES_SLOT_TEX_ENVFV: { | case GLES_SLOT_TEX_PARAMETERX:
  * CFLAGS -I$ROOT/include -Wno-pointer-to-int-cast -Wno-pointer-bool-conversion -framework OpenGL -framework VideoToolbox -framework CoreVideo -framework CoreMedia -framework CoreFoundation
@@ -52,6 +54,17 @@ int main(void) {
  destination(1);guest.i[0]=GL_REPLACE;assert(!dispatch(GLES_SLOT_TEX_ENVIV,GL_TEXTURE_ENV,GL_TEXTURE_ENV_MODE,base));
  query(GLES_SLOT_GET_TEX_ENVIV,GL_TEXTURE_ENV,GL_TEXTURE_ENV_MODE,1);assert(guest.i[0]==GL_REPLACE);
  GLuint texture;glGenTextures(1,&texture);glBindTexture(GL_TEXTURE_2D,texture);
+ query(GLES_SLOT_GET_TEX_PARAMETERIV,GL_TEXTURE_2D,0x912F,1);assert(guest.i[0]==0);
+ query(GLES_SLOT_GET_TEX_PARAMETERFV,GL_TEXTURE_2D,0x912F,1);assert(guest.f[0]==0);
+ gles_pvrtc_named_texture(texture,true)->immutable_levels=1;
+ query(GLES_SLOT_GET_TEX_PARAMETERIV,GL_TEXTURE_2D,0x912F,1);assert(guest.i[0]==1);
+ query(GLES_SLOT_GET_TEX_PARAMETERFV,GL_TEXTURE_2D,0x912F,1);assert(guest.f[0]==1);
+ query(780,GL_TEXTURE_2D,0x912F,1);assert(guest.i[0]==1);
+ GLuint cube;glGenTextures(1,&cube);glBindTexture(GL_TEXTURE_CUBE_MAP,cube);
+ gles_pvrtc_named_texture(cube,true)->immutable_levels=1;
+ query(GLES_SLOT_GET_TEX_PARAMETERIV,GL_TEXTURE_CUBE_MAP,0x912F,1);assert(guest.i[0]==1);
+ query(GLES_SLOT_GET_TEX_PARAMETERFV,GL_TEXTURE_CUBE_MAP,0x912F,1);assert(guest.f[0]==1);
+ glBindTexture(GL_TEXTURE_2D,texture);
  union {float f;uint32_t u;} value={.f=GL_LINEAR};
  assert(!dispatch(GLES_SLOT_TEX_PARAMETERF,GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,value.u));
  query(GLES_SLOT_GET_TEX_PARAMETERIV,GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,1);assert(guest.i[0]==GL_LINEAR);
@@ -68,6 +81,8 @@ int main(void) {
  {GLES_SLOT_GET_MATERIALFV,GL_FRONT_AND_BACK,GL_DIFFUSE},{GLES_SLOT_GET_MATERIALFV,GL_FRONT,GL_AMBIENT_AND_DIFFUSE},
  {GLES_SLOT_GET_TEX_ENVFV,GL_TEXTURE_2D,GL_TEXTURE_ENV_COLOR},{GLES_SLOT_GET_TEX_ENVIV,GL_TEXTURE_ENV,GL_TEXTURE_BORDER_COLOR},
  {GLES_SLOT_GET_TEX_PARAMETERFV,GL_TEXTURE_3D,GL_TEXTURE_MIN_FILTER},{GLES_SLOT_GET_TEX_PARAMETERIV,GL_TEXTURE_2D,GL_TEXTURE_BORDER_COLOR},
+ {GLES_SLOT_TEX_PARAMETERF,GL_TEXTURE_2D,0x912F},{GLES_SLOT_TEX_PARAMETERFV,GL_TEXTURE_2D,0x912F},
+ {GLES_SLOT_TEX_PARAMETERIV,GL_TEXTURE_2D,0x912F},{800,GL_TEXTURE_2D,0x912F},
  {GLES_SLOT_TEX_PARAMETERIV,GL_TEXTURE_2D,GL_TEXTURE_BORDER_COLOR},{GLES_SLOT_TEX_ENVIV,GL_TEXTURE_ENV,0xffff},
  {GLES_SLOT_LIGHTFV,GL_LIGHT0,0xffff},{GLES_SLOT_MATERIALFV,GL_FRONT_AND_BACK,0xffff}};
  for(unsigned i=0;i<sizeof(invalid)/sizeof(invalid[0]);i++) {
@@ -79,6 +94,6 @@ int main(void) {
  base=0xfffffffcu;query(GLES_SLOT_GET_MATERIALFV,GL_FRONT,GL_SHININESS,1);assert(guest.f[0]==12);
  destination(4);assert(dispatch(GLES_SLOT_GET_LIGHTFV,GL_LIGHT0,GL_AMBIENT,base)==-1 && !writes);
  assert(dispatch(GLES_SLOT_TEX_ENVIV,GL_TEXTURE_ENV,GL_TEXTURE_ENV_COLOR,base)==-1 && !reads);
- assert(glGetError()==GL_NO_ERROR);glDeleteTextures(1,&texture);g_hash_table_destroy(gh.crop);CGLSetCurrentContext(NULL);CGLDestroyContext(ctx);
+ assert(glGetError()==GL_NO_ERROR);glDeleteTextures(1,&texture);glDeleteTextures(1,&cube);g_hash_table_destroy(gh.pvrtc);g_hash_table_destroy(gh.crop);CGLSetCurrentContext(NULL);CGLDestroyContext(ctx);
  puts("PASS: light/material/texture parameter APIs, exact 1/3/4-word bounds, enum rejection and integer colors");
 }

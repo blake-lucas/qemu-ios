@@ -638,11 +638,36 @@ static void mdm_nas_ucs2_name(GByteArray *a, const char *name)
     g_free(units);
 }
 
+/* Network Description uses ASCII-7 for ASCII names and Unicode (UCS-2 LE) otherwise. */
+static void mdm_nas_network_name(GByteArray *a, const char *name, const uint8_t attributes[2])
+{
+    const uint8_t ascii7 = 1, unicode = 4;
+    uint8_t encoding = ascii7;
+
+    for (const uint8_t *p = (const uint8_t *)name; *p; p++) {
+        if (*p & 0x80) {
+            encoding = unicode;
+            break;
+        }
+    }
+    g_byte_array_append(a, &encoding, 1);
+    if (attributes) {
+        g_byte_array_append(a, attributes, 2);
+    }
+    if (encoding == unicode) {
+        mdm_nas_ucs2_name(a, name);
+    } else {
+        uint8_t length = strlen(name);
+        g_byte_array_append(a, &length, 1);
+        g_byte_array_append(a, name, length);
+    }
+}
+
 /*
  * NAS Get PLMN Name (0x44), TLV 0x10 "3GPP EONS PLMN Name": the service
- * provider name, then the short and long network names, each an encoding
- * (1, UCS-2 LE), for the network names the add-country-initials and spare-bits
- * bytes, and a length-prefixed string. iOS 10's CommCenter asks for the
+ * provider name, then the short and long network names, each a Network
+ * Description encoding, for the network names the add-country-initials and
+ * spare-bits bytes, and a length-prefixed string. CommCenter asks for the
  * registered PLMN's name here and shows it as the carrier; the modem's only
  * network is its own, so any other PLMN has no name.
  */
@@ -655,7 +680,7 @@ static void mdm_nas_plmn_name(GByteArray *a, const IosBbCore *bb,
     g_autoptr(GByteArray) v = g_byte_array_new();
     const char *name = bb->operator_long;
     const char *short_name = bb->operator_short[0] ? bb->operator_short : name;
-    const uint8_t ucs2 = 1, none = 0;
+    const uint8_t none[] = {0, 0};
 
     if (!plmn || len < 4) {
         result[0] = 1;
@@ -667,13 +692,9 @@ static void mdm_nas_plmn_name(GByteArray *a, const IosBbCore *bb,
     if (lduw_le_p(plmn) != atoi(mcc) || lduw_le_p(plmn + 2) != atoi(bb->plmn + 3)) {
         name = short_name = "";
     }
-    g_byte_array_append(v, &ucs2, 1);
-    mdm_nas_ucs2_name(v, name);
+    mdm_nas_network_name(v, name, NULL);
     for (int i = 0; i < 2; i++) {
-        g_byte_array_append(v, &ucs2, 1);
-        g_byte_array_append(v, &none, 1);
-        g_byte_array_append(v, &none, 1);
-        mdm_nas_ucs2_name(v, i ? name : short_name);
+        mdm_nas_network_name(v, i ? name : short_name, none);
     }
     tlv(a, 0x10, v->data, v->len);
 }

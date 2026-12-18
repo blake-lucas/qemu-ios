@@ -1394,9 +1394,12 @@ static void aes_write(void *opaque, hwaddr offset, uint64_t value,
             s->skg_control = v;
             if (v == 1) {
                 s->secret_valid &= ~(1u << 7);
-                s->skg_status |= aes_skg_candidate(s) ? 2 : 1;
+                /* The native N42 driver polls bit 0 for success and bit 1
+                 * for failure; reporting a successful derivation as 2 sends
+                 * iOS 6 down its SKG failure path. */
+                s->skg_status |= aes_skg_candidate(s) ? 1 : 2;
             } else if (v) {
-                s->skg_status |= 1;
+                s->skg_status |= 2;
             }
             return;
         case 0x430: s->skg_status &= ~(v & 3); return;
