@@ -10881,7 +10881,8 @@ static int64_t gles_host_call_1(CPUState *cpu, uint32_t slot, uint32_t ctx,
         return storage;
     }
 
-    case GLES_ID_glFlushMappedBufferRangeEXT: {
+    case GLES_ID_glFlushMappedBufferRangeEXT:
+    case GLES_ID_glFlushMappedBufferRangeAPPLE: {
         GLESBuffer *b = gles_buffer_bound(a[0]);
         uint32_t off = a[1], n = a[2];
         if (a[0] != GL_ARRAY_BUFFER && a[0] != GL_ELEMENT_ARRAY_BUFFER) {
