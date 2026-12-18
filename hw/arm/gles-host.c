@@ -4420,7 +4420,7 @@ static bool gles_anisotropy_max(GLint *v)
     return true;
 }
 
-static unsigned gles_texparam_nparams(uint32_t target, uint32_t pname)
+static unsigned gles_texparam_nparams(uint32_t target, uint32_t pname, bool query)
 {
     if (target != GL_TEXTURE_2D && target != GL_TEXTURE_CUBE_MAP
 #ifdef GLES_HOST_EGL_ES
@@ -4433,7 +4433,8 @@ static unsigned gles_texparam_nparams(uint32_t target, uint32_t pname)
     case GL_GENERATE_MIPMAP:
     /* EXT_texture_filter_anisotropic (QuartzCore sets 8x on every layer texture) and
      * APPLE_texture_max_level: the same tokens on the desktop. */
-    case 0x84FE: case 0x813D: case 0x912F: return 1; /* GL_TEXTURE_IMMUTABLE_FORMAT */
+    case 0x84FE: case 0x813D: return 1;
+    case 0x912F: return query; /* GL_TEXTURE_IMMUTABLE_FORMAT is read-only. */
     default: return 0;
     }
 }
@@ -4508,7 +4509,7 @@ static bool gles_pname_is_enum(uint32_t pname)
     case GL_FOG_MODE: case GL_TEXTURE_ENV_MODE: case GL_GENERATE_MIPMAP:
     case GL_LIGHT_MODEL_TWO_SIDE: case 0x8862:
     case GL_TEXTURE_MIN_FILTER: case GL_TEXTURE_MAG_FILTER:
-    case GL_TEXTURE_WRAP_S: case GL_TEXTURE_WRAP_T:
+    case GL_TEXTURE_WRAP_S: case GL_TEXTURE_WRAP_T: case 0x912F:
     case GL_COMBINE_RGB: case GL_COMBINE_ALPHA:
     case GL_SRC0_RGB: case GL_SRC1_RGB: case GL_SRC2_RGB:
     case GL_SRC0_ALPHA: case GL_SRC1_ALPHA: case GL_SRC2_ALPHA:
@@ -10262,7 +10263,7 @@ static int64_t gles_host_call_1(CPUState *cpu, uint32_t slot, uint32_t ctx,
         } else if (slot == GLES_SLOT_GET_TEX_ENVFV || slot == GLES_SLOT_GET_TEX_ENVIV) {
             n = gles_texenv_nparams(a[0], a[1]);
         } else {
-            n = gles_texparam_nparams(a[0], a[1]);
+            n = gles_texparam_nparams(a[0], a[1], true);
         }
         if (!n) {
             gles_refuse("get:%u:0x%x/0x%x", slot, a[0], a[1]);
@@ -10298,7 +10299,7 @@ static int64_t gles_host_call_1(CPUState *cpu, uint32_t slot, uint32_t ctx,
     }
 
     case GLES_SLOT_TEX_PARAMETERF:
-        if (!gles_texparam_nparams(a[0], a[1])) {
+        if (!gles_texparam_nparams(a[0], a[1], false)) {
             gles_refuse("texparam:0x%x/0x%x", a[0], a[1]);
             return gles_reject(GL_INVALID_ENUM);
         }
@@ -10311,7 +10312,7 @@ static int64_t gles_host_call_1(CPUState *cpu, uint32_t slot, uint32_t ctx,
     case GLES_SLOT_TEX_ENVIV: {
         union { GLfloat f[4]; GLint i[4]; } p = {0};
         unsigned n = slot == GLES_SLOT_TEX_ENVIV ? gles_texenv_nparams(a[0], a[1]) :
-                                                 gles_texparam_nparams(a[0], a[1]);
+                                                 gles_texparam_nparams(a[0], a[1], false);
         if (slot != GLES_SLOT_TEX_ENVIV && a[0] == GL_TEXTURE_2D &&
             a[1] == GL_TEXTURE_CROP_RECT_OES) {
             /* Desktop GL has no crop rect; it lives here, keyed by the bound
@@ -11593,7 +11594,7 @@ static int64_t gles_host_call_1(CPUState *cpu, uint32_t slot, uint32_t ctx,
             g_hash_table_insert(gh.crop, GUINT_TO_POINTER((guint)bound), rect);
             return 0;
         }
-        n = gles_texparam_nparams(a[0], a[1]);
+        n = gles_texparam_nparams(a[0], a[1], false);
         if (!n) {
             gles_refuse("texparam:0x%x/0x%x", a[0], a[1]);
             return gles_reject(GL_INVALID_ENUM);
@@ -11615,7 +11616,7 @@ static int64_t gles_host_call_1(CPUState *cpu, uint32_t slot, uint32_t ctx,
         unsigned n = slot == 777 ? (a[0] >= GL_LIGHT0 && a[0] <= GL_LIGHT7 ? gles_light_nparams(a[1]) : 0) :
                      slot == 778 ? ((a[0] == GL_FRONT || a[0] == GL_BACK) && a[1] != GL_AMBIENT_AND_DIFFUSE ?
                                     gles_material_nparams(a[1]) : 0) :
-                     slot == 779 ? gles_texenv_nparams(a[0], a[1]) : gles_texparam_nparams(a[0], a[1]);
+                     slot == 779 ? gles_texenv_nparams(a[0], a[1]) : gles_texparam_nparams(a[0], a[1], true);
         if (!n) {
             gles_refuse("get:%u:0x%x/0x%x", slot, a[0], a[1]);
             return gles_reject(GL_INVALID_ENUM);
@@ -11623,7 +11624,12 @@ static int64_t gles_host_call_1(CPUState *cpu, uint32_t slot, uint32_t ctx,
         if (slot == 777) glGetLightfv(a[0], a[1], p);
         else if (slot == 778) glGetMaterialfv(a[0], a[1], p);
         else if (slot == 779) glGetTexEnvfv(a[0], a[1], p);
-        else glGetTexParameterfv(a[0], a[1], p);
+        else if (a[1] == 0x912F) {
+            GLESPVRTC *storage = gles_immutable_texture(a[0], false);
+            p[0] = storage && storage->immutable_levels;
+        } else {
+            glGetTexParameterfv(a[0], a[1], p);
+        }
         return gles_write_xparams(cpu, a[2], a[1], n, p);
     }
 #if !defined(GLES_HOST_EAGL) || defined(GLES_HOST_EGL_ES)
