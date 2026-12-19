@@ -49,9 +49,11 @@
 #include "hw/arm/ipod_touch_mbx.h"
 #include "hw/arm/ipod_touch_i2s.h"
 #include "hw/arm/ipod_touch_piezo.h"
+#include "hw/arm/ipod_touch_wm8758.h"
 #include "target/arm/cpregs.h"
 #include "hw/arm/guest-services/general.h"
 #include "hw/arm/guest-services/gles.h"
+#include "qemu/guest-random.h"
 #include "hw/arm/ipod_touch_aes.h"
 #include "hw/arm/ipod_touch_sha1.h"
 #include "hw/arm/ipod_touch_buttons.h"
@@ -89,6 +91,7 @@ static const S5L8900Board n45_board = {
     .codec_i2s = { N45_IIS1_BASE, 1, N45_I2S1_DMA_REQ_ID, 0xaa, .host_output = false },
     .i2s_ram_bases = { N45_IIS0_BASE, N45_IIS2_BASE },
     .piezo = true,
+    .hp_detect_gpio = N45_GPIO_HP_DETECT,
     .touch = "multitouch", .touch_atn_irq = 0x9b, .touch_cs_gpio = -1,
     .home_gpio = N45_GPIO_BUTTON_HOME, .home_irq = N45_GPIO_BUTTON_HOME_IRQ,
     .power_gpio = N45_GPIO_BUTTON_POWER, .power_irq = N45_GPIO_BUTTON_POWER_IRQ,
@@ -410,8 +413,9 @@ static void n45_stage_boot_chain(IPodTouch1GMachineState *s)
 
 /*
  * Guest services on the QEMU_CALL register (mcr p15, 3, rX, c15, c15, 0), as the 2G and iPad 1 have
- * it: the GL bridge the 1.x OpenGLES front end (contrib/it-gles/gles2x.c, OpenGLES-1x) calls, and
- * guest-package delivery. 1.x has no agent, keyboard or pasteboard service yet.
+ * it: the GL bridge the 1.x OpenGLES front end (contrib/it-gles/gles2x.c, OpenGLES-1x) calls,
+ * guest-package delivery, and the guest agent (it_agent: halt for a clean Stop, files, spawn, sync, the
+ * clock). 1.x has no pasteboard (its agent's clipboard worker finds none and stops) and no keyboard service.
  */
 static void n45_qemu_call(CPUARMState *env, const ARMCPRegInfo *ri, uint64_t value)
 {
@@ -435,6 +439,27 @@ static void n45_qemu_call(CPUARMState *env, const ARMCPRegInfo *ri, uint64_t val
     case QC_GLES_PING:
         q.retval = QC_GLES_PING_MAGIC;
         break;
+    case QC_AG_HELLO:
+    case QC_AG_POLL:
+    case QC_AG_READ:
+    case QC_AG_WRITE:
+    case QC_AG_DONE:
+    case QC_AG_HOSTTIME:
+    case QC_UI_POLL:
+    case QC_UI_READ:
+    case QC_UI_WRITE:
+    case QC_UI_DONE:
+    case QC_AG_UI_ROUTE: {
+        uint64_t candidate = 0;
+        if (q.call_number == QC_AG_HELLO || q.call_number == QC_AG_UI_ROUTE) {
+            qemu_guest_getrandom_nofail(&candidate, sizeof(candidate));
+        }
+        q.retval = ipod_agent_call(s->agent, q.call_number, q.args.ag.token, q.args.ag.buffer_guest_ptr,
+                                   q.args.ag.offset, q.args.ag.length, qemu_clock_get_ms(QEMU_CLOCK_REALTIME),
+                                   candidate, guest_copy, cs);
+        err = q.retval < 0 ? EINVAL : 0;
+        break;
+    }
     default:
         if (!guest_pkg_call(&s->pkg, cs, &q, &err)) {
             q.retval = -1;
@@ -463,6 +488,7 @@ static void n45_cpu_reset(void *opaque)
 
     gles_host_set_debug(s->gles_debug);
     gles_host_reset();
+    ipod_agent_reset(s->agent);
     cpu_reset(CPU(s->cpu));
     /* (The volume pads rest high by the GPIO block's own reset, rest-high-*: this
      * handler runs before the device resets, so pad levels set here were lost and
@@ -719,9 +745,10 @@ static void m68_modem_battery(void *opaque)
 
 /* One S5L8900 I2S controller (the 2G's model, the same AppleS5L8900XI2SController driver) at its DT wiring. */
 static void n45_i2s_port(IPodTouch1GMachineState *s, MemoryRegion *sysmem, PL080State **dmac,
-                         const S5L8900I2SPort *port, Clock *lrclk)
+                         const S5L8900I2SPort *port, Clock *lrclk, DeviceState *headphone_codec)
 {
     DeviceState *dev = qdev_new(TYPE_IPOD_TOUCH_I2S);
+    bool host_output = port->host_output;
 
     if (lrclk) {
         qdev_connect_clock_in(dev, "lrclk", lrclk);
@@ -732,7 +759,13 @@ static void n45_i2s_port(IPodTouch1GMachineState *s, MemoryRegion *sysmem, PL080
     IPOD_TOUCH_I2S(dev)->dma_req_id = port->dma_req;
     qdev_prop_set_uint32(dev, "ready-gpio-group", port->ready_irq / 32);
     qdev_prop_set_uint32(dev, "ready-gpio-bit", port->ready_irq % 32);
-    qdev_prop_set_bit(dev, "host-output", port->host_output);
+    if (headphone_codec) {
+        /* the host plays what the headphones would, at the codec's headphone level */
+        host_output = true;
+        IPOD_TOUCH_I2S(dev)->codec_gain = wm8758_headphone_gain;
+        IPOD_TOUCH_I2S(dev)->codec_gain_opaque = headphone_codec;
+    }
+    qdev_prop_set_bit(dev, "host-output", host_output);
     pl080_attach_paced_peripheral(dmac[port->dmac], port->dma_req);
     sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
     memory_region_add_subregion(sysmem, port->base, &IPOD_TOUCH_I2S(dev)->iomem);
@@ -955,6 +988,8 @@ static void n45_machine_init(MachineState *machine)
                                          N45_UART3_BASE, N45_UART4_BASE };
         dev = qdev_new("exynos4210.uart");
         qdev_prop_set_bit(dev, "s5l8720-irq", true);
+        /* Its serial driver acknowledges before it reads: see exynos4210_uart_receive. */
+        qdev_prop_set_bit(dev, "rx-latch", true);
         /* The M68's UART3: the CSR BlueCore that BTServer's BlueTool brings up (the N45 has no Bluetooth). */
         qdev_prop_set_chr(dev, "chardev", i == 1 && modem ? modem :
                           i == 3 && s->board == &m68_board ? it_bt_csr_chardev(serial_hd(3)) : serial_hd(i));
@@ -1048,7 +1083,11 @@ static void n45_machine_init(MachineState *machine)
     /* usb-tcp-addr: the host bridge (usbmuxd-qemu) the device-mode core talks to, as on the 2G */
     dev = ipod_touch_init_usb_otg(n45_irq(s, N45_USB_OTG_IRQ), (uint32_t *)s5l8900_usb_hwcfg);
     DeviceState *usb_otg_dev = dev;
-    synopsys_usb_set_tcp_addr(S5L8900USBOTG(dev), s->usb_tcp_addr);
+    s->usb_otg = S5L8900USBOTG(dev);
+    synopsys_usb_set_tcp_addr(s->usb_otg, s->usb_tcp_addr);
+    /* No bridge, no cable: the PMU and the core's session comparators agree from power-on. */
+    s->usb_attached &= (s->usb_tcp_addr && s->usb_tcp_addr[0]) || getenv("IT_USB_TCP");
+    s->usb_otg->cable_attached = s->usb_attached;
     sysbus_realize(SYS_BUS_DEVICE(dev), &error_fatal);
     memory_region_add_subregion(sysmem, N45_USBOTG_BASE, &S5L8900USBOTG(dev)->iomem);
     dev = qdev_new("ipodtouch.usbphys");
@@ -1101,6 +1140,8 @@ static void n45_machine_init(MachineState *machine)
         I2CSlave *pmu = i2c_slave_new("pcf50633", 0x73);
         s->pmu = PCF50633(pmu);
         pcf50633_set_rtc_epoch(s->pmu, s->rtc_epoch);
+        /* the PMU's clock and the agent's time sync agree on a pinned date */
+        ipod_agent_set_clock_offset(s->agent, s->pmu->rtc_offset);
         qdev_prop_set_uint8(DEVICE(pmu), "shutdown-reg", 0x0c);
         /* MBCS1 USBPRES|USBOK: a host on the cable. Without it the power source reads "ext 0",
          * the USB stack stops ("cable removed") and the device deep-sleeps after the boot. */
@@ -1112,7 +1153,7 @@ static void n45_machine_init(MachineState *machine)
         qdev_prop_set_uint8(DEVICE(pmu), "backlight-enable-bit", 0x01);
         qdev_prop_set_uint8(DEVICE(pmu), "backlight-level-reg", 0);
         qdev_prop_set_uint8(DEVICE(pmu), "backlight-led-reg", 0x28);   /* LEDOUT, reported, not rendered */
-        PCF50633(pmu)->usb_cable = (s->usb_tcp_addr && s->usb_tcp_addr[0]) || getenv("IT_USB_TCP");
+        PCF50633(pmu)->usb_cable = s->usb_attached;
         i2c_slave_realize_and_unref(pmu, i2c[s->board->pmu_i2c], &error_fatal);
         qdev_connect_gpio_out(DEVICE(pmu), 0, qdev_get_gpio_in(DEVICE(s->sysic), 0x55));
     }
@@ -1148,13 +1189,29 @@ static void n45_machine_init(MachineState *machine)
      */
     const S5L8900Board *bd = s->board;
     /*
-     * N45: no host voice. The WM8758's analog side (the headphone jack) is
-     * not modeled, and the guest's Beep PCM here replays the ring's tail every
-     * 0.37 s after a sound. The Mac hears the piezo (ipod_touch_piezo.c), what
-     * an N45 with nothing in the jack plays. The M68 has no piezo: its clicks
-     * and ringer are this PCM, so the host plays it.
+     * N45: the WM8758 drives only the headphone jack (the speakerless 1G's
+     * system sounds are its piezo, ipod_touch_piezo.c). With headphones in,
+     * the host plays this PCM at the codec's headphone level: music, video
+     * and the Beep half of each system sound (a square-wave tone like the
+     * piezo's); with nothing in the jack, only the piezo. LT_HEADPHONES=1/0
+     * overrides the machine option, for A/B runs. The M68 has no piezo: its
+     * clicks and ringer are this PCM, so the host plays it.
      */
-    n45_i2s_port(s, sysmem, dmac, &bd->codec_i2s, qdev_get_clock_out(DEVICE(codec), "lrclk"));
+    const char *hp_env = getenv("LT_HEADPHONES");
+    bool headphones = bd->hp_detect_gpio && (hp_env ? strcmp(hp_env, "0") != 0 : s->headphones);
+
+    if (headphones) {
+        /*
+         * The jack's detect reads high, an input kept through a reboot. With it low,
+         * mediaserverd mutes the headphone outputs (wm8758_headphone_gain), so even
+         * music would play silent. Set before the guest runs, so no interrupt (the
+         * DT's <0x4d 7>) is needed: the driver reads the level as it starts.
+         */
+        gpio_set_on(s->gpio->gpio_state, bd->hp_detect_gpio);
+        ipod_touch_gpio_input_changed(s->gpio, bd->hp_detect_gpio);
+    }
+    n45_i2s_port(s, sysmem, dmac, &bd->codec_i2s, qdev_get_clock_out(DEVICE(codec), "lrclk"),
+                 headphones ? DEVICE(codec) : NULL);
     /*
      * The M68's baseband voice port, which carries what the speaker plays. With the window plain RAM,
      * AppleBasebandOutput's DMA start failed (device not ready), mediaserverd's StartIO with it, and the
@@ -1162,7 +1219,7 @@ static void n45_machine_init(MachineState *machine)
      * port); the modem drives none here, so the port stays at 44.1 kHz.
      */
     if (bd->bb_i2s.base) {
-        n45_i2s_port(s, sysmem, dmac, &bd->bb_i2s, NULL);
+        n45_i2s_port(s, sysmem, dmac, &bd->bb_i2s, NULL, NULL);
     }
 
     /*
@@ -1239,6 +1296,42 @@ static void n45_set_usb_wrangler_quirk(Object *obj, Visitor *v, const char *name
                                        void *opaque, Error **errp)
 {
     visit_type_bool(v, name, &IPOD_TOUCH_1G_MACHINE(obj)->usb_wrangler_quirk, errp);
+}
+
+static bool n45_get_headphones(Object *obj, Error **errp)
+{
+    return IPOD_TOUCH_1G_MACHINE(obj)->headphones;
+}
+
+static void n45_set_headphones(Object *obj, bool value, Error **errp)
+{
+    IPodTouch1GMachineState *s = IPOD_TOUCH_1G_MACHINE(obj);
+
+    if (s->cpu) {
+        error_setg(errp, "headphones must be set before the machine starts");
+        return;
+    }
+    s->headphones = value;
+}
+
+static bool n45_get_usb_attached(Object *obj, Error **errp)
+{
+    IPodTouch1GMachineState *s = IPOD_TOUCH_1G_MACHINE(obj);
+
+    return s->usb_otg ? s->usb_otg->cable_attached : s->usb_attached;   /* the core's, as a snapshot restored it */
+}
+
+/* Plug or pull the cable at run time: the PMU's USBPRES|USBOK and its USBINS/USBREM event, and the
+ * core's session-valid bits and its link to the host bridge (dropped on pull, redialled on plug). */
+static void n45_set_usb_attached(Object *obj, bool value, Error **errp)
+{
+    IPodTouch1GMachineState *s = IPOD_TOUCH_1G_MACHINE(obj);
+
+    s->usb_attached = value;
+    if (s->pmu) {
+        pcf50633_set_usb_cable(s->pmu, value);
+        synopsys_usb_set_cable(s->usb_otg, value);
+    }
 }
 
 static void n45_get_tvout_workaround(Object *obj, Visitor *v, const char *name,
@@ -1388,6 +1481,11 @@ static void n45_machine_class_init(ObjectClass *klass, const void *data)
     object_class_property_set_description(klass, "tvout-workaround",
         "physical address of a kernel word to pin at zero for the TV-out driver (0 = off)");
 
+    object_class_property_add_bool(klass, "headphones", n45_get_headphones, n45_set_headphones);
+    object_class_property_set_description(klass, "headphones",
+        "Headphones in the jack: the host plays the codec's output at its headphone level, beside the piezo "
+        "(default off; the iPod touch 1G, whose codec drives only the jack; the iPhone ignores it)");
+
     object_class_property_add_bool(klass, "wifi", n45_get_wifi, n45_set_wifi);
     object_class_property_set_description(klass, "wifi",
         "on (default): the Marvell 88W8686 on the SDIO bus, its frames on -netdev id=wifi0, "
@@ -1421,6 +1519,36 @@ static bool n45_get_display_sleeping(Object *obj, Error **errp)
     return lcd_backlight_is_off();
 }
 
+/* The agent's properties (the app and tests drive it over QMP), as the S5L8920's. */
+static void n45_set_agent_request(Object *obj, const char *value, Error **errp)
+{
+    int error = ipod_agent_submit(IPOD_TOUCH_1G_MACHINE(obj)->agent, value);
+    if (error) {
+        error_setg(errp, "%s", ipod_agent_submit_error(error));
+    }
+}
+
+static void n45_cancel_agent_request(Object *obj, const char *value, Error **errp)
+{
+    ipod_agent_cancel(IPOD_TOUCH_1G_MACHINE(obj)->agent, value);
+}
+
+static char *n45_get_agent_result(Object *obj, Error **errp)
+{
+    return ipod_agent_take_result(IPOD_TOUCH_1G_MACHINE(obj)->agent);
+}
+
+static char *n45_get_agent_status(Object *obj, Error **errp)
+{
+    return g_strdup(ipod_agent_status(IPOD_TOUCH_1G_MACHINE(obj)->agent, qemu_clock_get_ms(QEMU_CLOCK_REALTIME)));
+}
+
+static void n45_instance_finalize(Object *obj)
+{
+    ipod_agent_publish(NULL);
+    ipod_agent_free(IPOD_TOUCH_1G_MACHINE(obj)->agent);
+}
+
 static void n45_instance_init(Object *obj)
 {
     /* -M ...,rtc-epoch=N: the PMU clock reads N (Unix seconds) at power-on and runs on; 0 is the host's */
@@ -1429,8 +1557,18 @@ static void n45_instance_init(Object *obj)
     object_property_set_description(obj, "display-sleeping",
         "Guest-controlled LCD backlight is off; not PMU standby or shutdown");
     IPOD_TOUCH_1G_MACHINE(obj)->usb_wrangler_quirk = true;
+    IPOD_TOUCH_1G_MACHINE(obj)->usb_attached = true;
+    object_property_add_bool(obj, "usb-attached", n45_get_usb_attached, n45_set_usb_attached);
+    object_property_set_description(obj, "usb-attached",
+        "The cable is in (default on while usb-tcp-addr names a host); settable at run time to plug/unplug");
     IPOD_TOUCH_1G_MACHINE(obj)->wifi = true;
     guest_pkg_init(&IPOD_TOUCH_1G_MACHINE(obj)->pkg, obj);
+    IPOD_TOUCH_1G_MACHINE(obj)->agent = ipod_agent_new();
+    ipod_agent_publish(IPOD_TOUCH_1G_MACHINE(obj)->agent);
+    object_property_add_str(obj, "agent-request", NULL, n45_set_agent_request);
+    object_property_add_str(obj, "agent-cancel", NULL, n45_cancel_agent_request);
+    object_property_add_str(obj, "agent-result", n45_get_agent_result, NULL);
+    object_property_add_str(obj, "agent-status", n45_get_agent_status, NULL);
     object_property_add_str(obj, "gles-rejects", n45_get_gles_rejects, NULL);
     object_property_set_description(obj, "gles-rejects",
         "Every refusal the GL bridge made so far, one NAME<tab>COUNT per line");
@@ -1503,6 +1641,7 @@ static const TypeInfo n45_machine_info = {
     .interfaces    = arm_machine_interfaces,
     .instance_size = sizeof(IPodTouch1GMachineState),
     .instance_init = n45_instance_init,
+    .instance_finalize = n45_instance_finalize,
     .class_init    = n45_machine_class_init,
 };
 

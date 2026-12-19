@@ -73,6 +73,9 @@ _qemu_ios_ui_touch
 _qemu_ios_ui_modem_set
 _qemu_ios_ui_modem_status
 _qemu_ios_ui_modem_free
+_qemu_ios_ui_gps_fix
+_qemu_ios_ui_gps_session
+_qemu_ios_ui_wifi_bssid
 _qemu_ios_ui_touch2
 _qemu_ios_ui_button
 _qemu_ios_ui_input_sequence
@@ -134,6 +137,10 @@ _qemu_ios_profile_start
 _qemu_ios_profile_stop
 _qemu_ios_profile_status
 _qemu_ios_ui_paused
+_qemu_ios_media_api
+_qemu_ios_media_probe
+_qemu_ios_media_convert
+_qemu_ios_media_free
 SYMS
 
 bash macos-link-dylib.sh

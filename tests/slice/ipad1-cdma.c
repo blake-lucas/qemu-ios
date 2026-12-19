@@ -17,6 +17,11 @@
  *     sleep check, LightTouchMac issue 83); 3.2 polls its AES pair (0x180,
  *     0x80) and panics on an interrupt ("CDMA M2M unexpected interrupt").
  *
+ *   - A channel stalled inside a segment resumes with the byte count the
+ *     guest may have rewritten (CH_REMAIN); one past the segment limit is a
+ *     channel error, not a 4 GiB transfer into the AES engine (whose buffer
+ *     size wrapped: a host heap overflow from three register writes).
+ *
  * Mutations: bypass the AES-256 file layer and the protected read/write
  * assertions fail; ignore an IV descriptor and the captured-IV assertions fail;
  * apply the AES-128 media transform and the clear-page assertions fail.
@@ -24,7 +29,7 @@
  * SLICE include/hw/arm/ipod_touch_guard.h range static inline uint64_t it_guard_idx | #endif /* HW_ARM_IPOD_TOUCH_GUARD_H
  * SLICE hw/arm/s5l8930_cdma.c range #define CDMA_CHANNELS  | /* Per-IPSW GID stand-in
  * SLICE hw/arm/s5l8930_cdma.c define GID_|CDMA_PACED_[A-Z_]+_NS
- * SLICE hw/arm/s5l8930_cdma.c fn aes_trace_tag gid_lookup aes_apply fifo_push aes_feed aes_for_channel cdma_bulk_enabled cdma_is_memory cdma_src cdma_fifo_fed cdma_update_irq fifo_pop cdma_waits_for_uart cdma_fifo_xfer cdma_run cdma_is_paced cdma_paced_advance cdma_paced_pos cdma_pace_arm cdma_pace_tick cdma_paced_stop cdma_start_paced cdma_read cdma_write s5l8930_cdma_sink_done s5l8930_cdma_set_source s5l8930_cdma_kick cdma_kick_deferred cdma_post_load
+ * SLICE hw/arm/s5l8930_cdma.c fn aes_trace_tag gid_lookup aes_apply fifo_push aes_feed aes_for_channel cdma_bulk_enabled cdma_i2s_bulk_enabled cdma_is_memory cdma_src cdma_fifo_fed cdma_update_irq fifo_pop cdma_waits_for_uart cdma_fifo_xfer cdma_run cdma_is_paced cdma_paced_advance cdma_paced_pos cdma_pace_arm cdma_pace_tick cdma_paced_stop cdma_start_paced cdma_read cdma_write s5l8930_cdma_sink_done s5l8930_cdma_set_source s5l8930_cdma_kick cdma_kick_deferred cdma_post_load
  */
 #include <errno.h>
 #include <assert.h>
@@ -78,6 +83,9 @@ typedef int QCryptoCipherAlgo;
 #define QCRYPTO_CIPHER_ALGO_AES_256 2
 #define QCRYPTO_CIPHER_MODE_CBC 0
 static void error_report_err(Error *e) { (void)e; }
+#define error_report(...) ((void)0)
+/* the I2S bulk copy: none here, so a to-I2S chain takes the FIFO path */
+static uint32_t s5l8930_i2s_tx_bulk(hwaddr fifo, const uint8_t *buf, uint32_t len) { (void)fifo; (void)buf; (void)len; return 0; }
 #define warn_report(...) ((void)0)
 static int qcrypto_cipher_get_key_len(int a) { (void)a; return 32; }
 static QCryptoCipher *qcrypto_cipher_new(int a, int m, const uint8_t *k, size_t l, Error **e) {
@@ -279,7 +287,31 @@ static void check_uart_receive(uint64_t base, unsigned ports, unsigned port,
     free(s);
 }
 
+static uint32_t no_avail(void *o, hwaddr a, bool td) { (void)o; (void)a; (void)td; return 0; }
+static void check_resume_length(void) {
+    S5L8930CDMAState *s = calloc(1, sizeof *s);
+    s->num_channels = S5L8930_CDMA_CHANNELS;
+    s5l8930_cdma_set_source((DeviceState *)s, FIFO_A, 4, no_avail, NULL);
+    /* 15 bytes into AES context 1 on a memory channel leave a carry */
+    wr32(DESC, 0); wr32(DESC + 4, DESC_DATA | DESC_LAST | DESC_AES); wr32(DESC + 8, SRC); wr32(DESC + 12, 15);
+    setup_chan(s, 1, 0, 0, DESC);
+    CW(CHREG(1, CH_CTRL), CTRL_GO | (1 << 8));
+    assert(s->aes[1].carry_len == 15);
+    /* a device FIFO with no room stalls the channel inside its segment */
+    wr32(DESC + 12, 16);
+    setup_chan(s, 1, SET_TO_DEVICE, FIFO_A, DESC);
+    CW(CHREG(1, CH_CTRL), CTRL_GO);
+    assert(s->ch[1].in_seg && s->ch[1].remain == 16);
+    /* back on the AES context with a rewritten count: an error, nothing transferred */
+    CW(CHREG(1, CH_FIFO), 0); CW(CHREG(1, CH_SETTINGS), 0);
+    CW(CHREG(1, CH_REMAIN), 0xfffffff8);
+    CW(CHREG(1, CH_CTRL), CTRL_GO | (1 << 8));
+    assert((s->ch[1].ctrl & ST_ERROR) && s->ch[1].error == 2 && s->aes[1].carry_len == 15);
+    free(s);
+}
+
 int main(void) {
+    check_resume_length();
     check_uart_receive(S5L8930_UART_BASE(0), 6, 0, 1, false);
     check_uart_receive(S5L8930_UART_BASE(0), 6, 0, 2, false);
     check_uart_receive(0x32500000, 7, 3, 5, true); /* native N42 UART3 / CDMA16 */

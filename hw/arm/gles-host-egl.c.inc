@@ -10,15 +10,46 @@
 #include <stdio.h>
 #if defined(__ANDROID__) && defined(GLES_HOST_EGL_ES)
 #include "gles-host-driver.c.inc"
+#elif defined(GLES_HOST_EGL_ES)
+/* A desktop build of the native ES backend (a test rig for Android's): one GL provider, called directly. */
+#define GLES_DRIVER_RAW(name) name
 #endif
+
+/*
+ * A texture level as it was specified, for save states (gles-host-snapshot.c.inc): ES has no query for a level's
+ * size or format and no glGetTexImage. An RGB or RGBA level is read back through a framebuffer; for the others
+ * (alpha, luminance, red/green, float) shadow keeps the bytes it was given, tightly packed.
+ */
+typedef struct GLESEGLLevel {
+    unsigned width, height;
+    GLenum internal, format, type;
+    bool generated;     /* made by glGenerateMipmap from level 0, so made again rather than kept */
+    void *shadow;
+} GLESEGLLevel;
+#define GLES_EGL_LEVELS 13
 
 typedef struct GLESEGLTexture {
     unsigned name, native_name, width, height, target, refs;
     bool deleted, hidden;
     /* EXT_texture_filter_anisotropic's value where the host has no such state (gles_native_anisotropy_kept); 0: 1. */
     GLfloat max_anisotropy;
+    /* GL_TEXTURE_MAX_LEVEL and the min filter the guest set, where the host has no MAX_LEVEL
+     * (gles_native_max_level_kept); min_filter 0: the target's default. */
+    GLint min_filter, max_level;
+    bool max_level_set;
+    GLESEGLLevel level[GLES_EGL_LEVELS];
+    /* A cube map's levels, face by face from POSITIVE_X (GLES_EGL_LEVELS each); NULL until a face is specified. */
+    GLESEGLLevel *faces;
     struct GLESEGLTexture *next;
 } GLESEGLTexture;
+
+static void gles_egl_texture_free(GLESEGLTexture *texture)
+{
+    for (unsigned i = 0; i < GLES_EGL_LEVELS; i++) free(texture->level[i].shadow);
+    for (unsigned i = 0; texture->faces && i < 6 * GLES_EGL_LEVELS; i++) free(texture->faces[i].shadow);
+    free(texture->faces);
+    free(texture);
+}
 typedef struct GLESEGLTextures {
     unsigned refs;
     GLESEGLTexture *head;
@@ -131,7 +162,7 @@ static void CGLReleaseContext(CGLContextObj c)
     eglDestroySurface(gles_egl_display, c->surface);
     if (!--c->textures->refs) {
         GLESEGLTexture *texture=c->textures->head;
-        while (texture) { GLESEGLTexture *next=texture->next; free(texture); texture=next; }
+        while (texture) { GLESEGLTexture *next=texture->next; gles_egl_texture_free(texture); texture=next; }
         free(c->textures);
     }
     free(c);

@@ -19,9 +19,11 @@ if previous_manifest_sha256:
  if not archived.exists():archived.write_bytes(previous_path.read_bytes())
 commands=json.loads((build/'compile_commands.json').read_text())
 entry=next(c for c in commands if c['file'].endswith('/system/main.c'))
-compile_args=shlex.split(entry['command']); compiler=compile_args[:1]
+compile_args=shlex.split(entry['command'])
+# A compiler cache (ccache/sccache) in front of the compiler is part of the compiler command.
+compiler=compile_args[:2] if pathlib.Path(compile_args[0]).name in ('ccache','sccache') else compile_args[:1]
 base=[];skip=False
-for arg in compile_args[1:]:
+for arg in compile_args[len(compiler):]:
  if skip:skip=False;continue
  if arg in ('-o','-MF','-MQ','-MT'):skip=True;continue
  if arg in ('-c','-MD','-MMD') or arg.endswith('system/main.c'):continue
@@ -103,7 +105,7 @@ for name,sha in link_inputs.items():
   object_provenance[name]=previous.get('object_provenance',{}).get(name,{'recorded_engine_revision':previous['source_revision'],'object_sha256':sha,'origin':'unchanged object from earlier recorded engine'})
  else:object_provenance[name]={'recorded_engine_revision':revision,'object_sha256':sha,'origin':'new or changed object in current engine'}
 archive_member_inputs={}
-archiver=str(pathlib.Path(compiler[0]).parent/'llvm-ar') if (pathlib.Path(compiler[0]).parent/'llvm-ar').is_file() else 'ar'
+archiver=str(pathlib.Path(compiler[-1]).parent/'llvm-ar') if (pathlib.Path(compiler[-1]).parent/'llvm-ar').is_file() else 'ar'
 for name in link_inputs:
  path=pathlib.Path(name)
  if path.suffix!='.a' or path.read_bytes()[:8]!=b'!<thin>\n':continue

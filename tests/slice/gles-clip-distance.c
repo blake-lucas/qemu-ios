@@ -4,7 +4,7 @@
  * SLICE hw/arm/gles-host.c define GLES_MAX_STRING
  * SLICE:prefix hw/arm/gles-framebuffer-fetch.h fn gles_extension_prefix_end
  * SLICE:clip hw/arm/gles-clip-distance.h file
- * SLICE hw/arm/gles-host.c fn gles_es2_glsl
+ * SLICE hw/arm/gles-host.c fn gles_glsl_layout_locations gles_es2_glsl
  * CFLAGS -I$ROOT/include -Wno-pointer-to-int-cast -Wno-pointer-bool-conversion -framework OpenGL -framework VideoToolbox -framework CoreVideo -framework CoreMedia -framework CoreFoundation
  * PKG glib-2.0
  */

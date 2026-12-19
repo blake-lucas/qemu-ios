@@ -33,6 +33,7 @@ extern bool it_profile_on;
 #include "powervr/pvrtc.h"
 #include "migration/blocker.h"
 #include "migration/vmstate.h"
+#include "migration/qemu-file-types.h"
 #include "qapi/error.h"
 #include "cpu.h"
 #include "exec/target_page.h"
@@ -300,6 +301,18 @@ static inline bool gles_array_range(uint64_t ptr, uint64_t stride, uint64_t esz,
 }
 
 /*
+ * Whether an ES 1.1 client array has guest memory behind elements [first, ...). GL reads element i at
+ * pointer + i * stride, and GTA Chinatown Wars draws its whole city with a NULL vertex pointer and
+ * first = address / stride, which the MBX driver honors (issue 31). So a NULL pointer with first past 0 is read when
+ * the draw's position array is NULL-based too (null_base); otherwise it stays "no array", as an enabled array an app
+ * never pointed anywhere always was. Only draws that used to be dropped for lack of positions read more.
+ */
+static inline bool gles_array_sourced(uint32_t ptr, bool vbo, uint32_t first, bool null_base)
+{
+    return vbo || ptr || (first && null_base);
+}
+
+/*
  * Texture units modeled. ES 1.1 requires at least 2 and the MBX has exactly 2;
  * 8 costs four pointers apiece and means a guest that asks for more than the
  * hardware had still gets coherent state rather than a silently dropped array.
@@ -508,6 +521,8 @@ typedef struct {
     GHashTable *glsl_source;    /* guest shader id -> the source the guest gave (glGetShaderSource) */
     GHashTable *uloc;           /* guest program id -> uniform location map */
     GHashTable *fetch_programs; /* host program id -> translated fetch metadata */
+    GHashTable *sso;            /* guest program id -> GLESSsoProgram (gles-separate-shaders.h) */
+    GHashTable *sso_pairs;      /* pipeline program pairs -> GLESSsoPair, the host programs that draw them */
 } GLESGroup;
 
 typedef struct {
@@ -817,6 +832,12 @@ typedef struct {
      * glGetFramebufferAttachmentParameteriv: the drawable's attachments never reach the host. */
     GHashTable *fb_attach;
     GHashTable *fetch_programs;
+    GHashTable *sso, *sso_pairs;        /* as GLESGroup's, for a context without a group */
+    /* EXT_separate_shader_objects (gles-separate-shaders.h): the context's program pipelines by name, the last name
+     * given, the bound one, and the host program of the pipeline draw in progress. */
+    GHashTable *pipelines;
+    uint32_t pipeline_next, pipeline_bound;
+    GLuint sso_draw;
     /* gles_matrix_push: the matrices each stack keeps past the host's depth, how many in all, and the host's
      * maximum depth per kind (modelview, projection, texture; 0 until asked). */
     GLESMatrixStack matrix_stack[GLES_MATRIX_STACKS];
@@ -832,9 +853,9 @@ static Error *gles_save_blocker;
 
 static bool gles_begin_context(void)
 {
-#if defined(GLES_HOST_EAGL) || defined(GLES_HOST_EGL)
-    /* The CGL backend saves live GL state (gles-host-snapshot.c.inc); the
-     * iOS-host EAGL backend cannot yet. */
+#if defined(GLES_HOST_EAGL) && !defined(GLES_HOST_EGL_ES)
+    /* The desktop GL backends (CGL, WGL, EGL's desktop GL context on Linux) and Android's native ES one save live
+     * GL state (gles-host-snapshot.c.inc); the iOS-host EAGL and ANGLE backends cannot yet. */
     if (!qatomic_read(&gles_live_contexts)) {
         error_setg(&gles_save_blocker,
                    "Live OpenGL ES state cannot be saved (including accelerated system UI)");
@@ -1098,6 +1119,9 @@ static bool gles_index_range;
 /* LT_GLES_GLSL_HOIST=off leaves late #extension directives where the app put them (gles_glsl_hoist_extensions), for
  * same-binary A/B runs. */
 static bool gles_glsl_hoist;
+/* LT_GLES_GLSL_TRIM=off leaves stray tokens after #else and #endif (gles_glsl_trim_directives), for same-binary A/B
+ * runs. */
+static bool gles_glsl_trim;
 /* Focused wall timings, independent of per-draw and live capture timers. */
 static bool gles_context_prof;
 static bool gles_present_prof;
@@ -1143,6 +1167,8 @@ static void gles_read_switches(void)
     gles_index_range = !v || (strcmp(v, "off") && strcmp(v, "0"));
     v = getenv("LT_GLES_GLSL_HOIST");
     gles_glsl_hoist = !v || (strcmp(v, "off") && strcmp(v, "0"));
+    v = getenv("LT_GLES_GLSL_TRIM");
+    gles_glsl_trim = !v || (strcmp(v, "off") && strcmp(v, "0"));
     v = getenv("LT_GLES_CONTEXT_PROF");
     gles_context_prof = v && strcmp(v, "off") && strcmp(v, "0");
     v = getenv("LT_GLES_PRESENT_PROF");
@@ -1452,6 +1478,39 @@ static void gles_guest_gen_low(GLuint *ids, uint32_t n, GLESGenKind kind)
                     high, ids[i]);
         }
     }
+}
+
+/*
+ * A new framebuffer gets the lowest name free in its context, as on the device, whatever the driver numbered it. iOS
+ * hands a deleted framebuffer's name to the next one generated; Mesa numbers past the highest name in use. Fishing
+ * Kings (GitHub issue 35, iPhone 4) deletes its screen framebuffer 1 and generates the new one when its view is laid
+ * out again, while its fisher-pick screen kept the 1 it read at launch: given 3 here, that screen bound the deleted 1,
+ * which binding created empty (FRAMEBUFFER_INCOMPLETE_MISSING_ATTACHMENT), and drew a flat teal screen. A name stands
+ * in use while the driver holds it (bound at least once) or it means the drawable or has recorded attachments (the
+ * host binds gh.fbo for it instead); each name handed out is bound once here, which creates it, so neither the driver
+ * nor this count hands it out again before the guest binds it.
+ */
+static void gles_guest_gen_framebuffers(GLuint *ids, uint32_t n) {
+    GLint bound = 0;
+    GLuint next = 1;
+
+    glGetIntegerv(GL_FRAMEBUFFER_BINDING_EXT, &bound);
+    glDeleteFramebuffersEXT(n, ids);
+    for (uint32_t i = 0; i < n; i++) {
+        while (next < GLES_PRIVATE_NAME &&
+               (glIsFramebufferEXT(next) || g_hash_table_contains(gh.fbo_drawable, GUINT_TO_POINTER(next)) ||
+                (gh.fb_attach && g_hash_table_contains(gh.fb_attach, GUINT_TO_POINTER(next))))) {
+            next++;
+        }
+        if (next >= GLES_PRIVATE_NAME) {
+            gles_refuse("gen:framebuffer-names");
+            ids[i] = 0;
+            continue;
+        }
+        ids[i] = next++;
+        glBindFramebufferEXT(GL_FRAMEBUFFER_EXT, ids[i]);
+    }
+    glBindFramebufferEXT(GL_FRAMEBUFFER_EXT, bound);
 }
 
 /* A framebuffer's attachments as the guest made them: color 0, depth, stencil; each its type (GL_TEXTURE or
@@ -1964,6 +2023,102 @@ static bool gles_pointer_ok(GLenum client_state, uint32_t size, GLenum type)
     }
 }
 
+/*
+ * What the guest sees glIsEnabled say about a client array: its own enable state, not the host's. With the array
+ * cache the host's flags change only at a draw (gles_array_enable), so between the guest's glDisableClientState and
+ * the next draw the host still says enabled, and a game that saves the state and enables what it finds off drew
+ * nothing: Dino Jump (GitHub issue 23) disables its arrays, asks glIsEnabled, read "enabled", skipped its own
+ * glEnableClientState and then drew its frame's full-screen quad into the screen with no vertex array, so the
+ * picture stayed on the level's first frame while the game ran. The point-size array, which desktop GL has no
+ * flag for, was refused as an unknown capability the same way. false: not a client array.
+ */
+static bool gles_client_array_enabled(uint32_t cap, bool *enabled)
+{
+    switch (cap) {
+    case GL_VERTEX_ARRAY:           *enabled = gh.vertex.enabled; return true;
+    case GL_COLOR_ARRAY:            *enabled = gh.color.enabled; return true;
+    case GL_NORMAL_ARRAY:           *enabled = gh.normal.enabled; return true;
+    case GL_TEXTURE_COORD_ARRAY:    *enabled = gh.texcoord[gh.client_active_unit].enabled; return true;
+    case GL_POINT_SIZE_ARRAY_OES:   *enabled = gh.pointsize.enabled; return true;
+    case GL_WEIGHT_ARRAY_OES:       *enabled = gh.weight.enabled; return true;
+    case GL_MATRIX_INDEX_ARRAY_OES: *enabled = gh.matrix_index.enabled; return true;
+    default:                        return false;
+    }
+}
+
+/*
+ * What the guest sees glGet say about an ES 1.1 client array's layout, and the client-active unit: its own state, for
+ * the same reason as gles_client_array_enabled. The host holds the layout of the last draw's copy, which may be
+ * another mesh's (pointers reach the host only at a draw) or the widened float copy of a GL_FIXED or GL_BYTE array
+ * (type GL_FLOAT, stride 0). Irrlicht's forceCommitToVRAM, which Fishing Kings (GitHub issue 35) runs for each texture
+ * it loads, saves the vertex and texture-coordinate pointers with glGetPointerv and their layouts with glGet, draws one
+ * point from the stack, and restores them with glVertexPointer/glTexCoordPointer; a host answer would restore the
+ * guest's pointer under another layout. An array the guest never pointed answers GL's initial size 4, GL_FLOAT,
+ * stride 0. false: not one of these.
+ */
+static bool gles_client_array_get(uint32_t pname, GLint *out) {
+    const GLESArray *a;
+    enum { SIZE, TYPE, STRIDE } what;
+
+    switch (pname) {
+    case GL_CLIENT_ACTIVE_TEXTURE:
+        *out = GL_TEXTURE0 + gh.client_active_unit;
+        return true;
+    case GL_VERTEX_ARRAY_SIZE:
+        a = &gh.vertex;
+        what = SIZE;
+        break;
+    case GL_VERTEX_ARRAY_TYPE:
+        a = &gh.vertex;
+        what = TYPE;
+        break;
+    case GL_VERTEX_ARRAY_STRIDE:
+        a = &gh.vertex;
+        what = STRIDE;
+        break;
+    case GL_COLOR_ARRAY_SIZE:
+        a = &gh.color;
+        what = SIZE;
+        break;
+    case GL_COLOR_ARRAY_TYPE:
+        a = &gh.color;
+        what = TYPE;
+        break;
+    case GL_COLOR_ARRAY_STRIDE:
+        a = &gh.color;
+        what = STRIDE;
+        break;
+    case GL_NORMAL_ARRAY_TYPE:
+        a = &gh.normal;
+        what = TYPE;
+        break;
+    case GL_NORMAL_ARRAY_STRIDE:
+        a = &gh.normal;
+        what = STRIDE;
+        break;
+    case GL_TEXTURE_COORD_ARRAY_SIZE:
+        a = &gh.texcoord[gh.client_active_unit];
+        what = SIZE;
+        break;
+    case GL_TEXTURE_COORD_ARRAY_TYPE:
+        a = &gh.texcoord[gh.client_active_unit];
+        what = TYPE;
+        break;
+    case GL_TEXTURE_COORD_ARRAY_STRIDE:
+        a = &gh.texcoord[gh.client_active_unit];
+        what = STRIDE;
+        break;
+    default:
+        return false;
+    }
+    /* Set together by gles_set_pointer; the normal array's size is preset to 3, so its type says whether it was set. */
+    *out = what == STRIDE ? (GLint)a->stride
+           : !a->type     ? (what == SIZE ? 4 : GL_FLOAT)
+           : what == SIZE ? (GLint)a->size
+                          : (GLint)a->type;
+    return true;
+}
+
 static void gles_client_active(unsigned unit)
 {
     if (!gles_array_cache || gh.host_client_active_unit != unit) {
@@ -2116,7 +2271,7 @@ static const uint8_t *gles_array_bytes(CPUState *cpu, GLESArray *a, uint32_t fir
     /* A zero `ptr` is a legitimate offset into a bound buffer -- offset 0 is
      * where geometry usually starts -- so the null-pointer guard only applies
      * to the guest-VA case. */
-    if (!a->enabled || (!a->ptr && !a->vbo) || !count) {
+    if (!a->enabled || !gles_array_sourced(a->ptr, a->vbo, first, !gh.vertex.ptr && !gh.vertex.vbo) || !count) {
         return NULL;
     }
     esz = gles_type_size(a->type) * a->size;
@@ -2345,8 +2500,10 @@ static void gles_draw_sized_points(CPUState *cpu, uint32_t first,
     GLfloat saved = 1.0f;
     uint32_t i;
 
-    if ((!a->ptr && !a->vbo) || (a->type != GL_FLOAT && a->type != 0x140C)) {
-        if (a->ptr || a->vbo) gles_refuse("pointsize:type:0x%x", a->type);
+    bool sourced = gles_array_sourced(a->ptr, a->vbo, first, !gh.vertex.ptr && !gh.vertex.vbo);
+
+    if (!sourced || (a->type != GL_FLOAT && a->type != 0x140C)) {
+        if (sourced) gles_refuse("pointsize:type:0x%x", a->type);
         glDrawArrays(GL_POINTS, 0, count);
         return;
     }
@@ -3002,6 +3159,7 @@ static unsigned gles_query_count(uint32_t pname)
     case 0x8800: case 0x8801: case 0x8802: case 0x8803: /* STENCIL_BACK_* */
     case 0x8CA3: case 0x8CA4: case 0x8CA5:
     case GLES_VERTEX_ARRAY_BINDING_OES:
+    case 0x825A:                                        /* PROGRAM_PIPELINE_BINDING_EXT */
         return 1;
     case GL_COMPRESSED_TEXTURE_FORMATS:
         return gles_compressed_count();
@@ -3125,6 +3283,7 @@ static unsigned gles_query_count(uint32_t pname)
     case GL_TEXTURE_COORD_ARRAY_TYPE:
     case GL_TEXTURE_STACK_DEPTH:
     case GL_UNPACK_ALIGNMENT:
+    case 0x8A16:                        /* UNPACK_ROW_BYTES_APPLE */
     case GL_VERTEX_ARRAY:
     case GL_VERTEX_ARRAY_SIZE:
     case GL_VERTEX_ARRAY_STRIDE:
@@ -3443,7 +3602,14 @@ static void gles_check_texcoords(void)
 {
     static bool warned;
 
-    if (warned || !glIsEnabled(GL_TEXTURE_2D) || gles_texcoord_mask()) {
+    /* GL_TEXTURE_2D is an ES 1 capability: an ES host's ES 2 context answers
+     * glIsEnabled of it with INVALID_ENUM. Strict mode drained that right after
+     * as the draw's own error, so every Android log showed "REFUSED
+     * draw-error:0x500" for the first ES 2 draw (CoreAnimation's), a lead in
+     * issues 66 and 67 that was ours and harmless; with IT_GLES_STRICT=0 it
+     * would have reached the guest's next glGetError. ES 2 has no
+     * fixed-function texturing to warn about. */
+    if (warned || gh.api_version == 2 || !glIsEnabled(GL_TEXTURE_2D) || gles_texcoord_mask()) {
         return;
     }
     warned = true;
@@ -3613,10 +3779,12 @@ static bool gles_program_fetches(GLuint program)
  * program and the target. A driver that dies inside a draw leaves no other
  * trace of what it was asked to do.
  */
+static GLuint gles_draw_program(void);
+
 static void gles_draw_record(const char *what, uint32_t mode, uint32_t count, uint32_t attribs)
 {
     QemuIosCrashNote *n = &qemu_ios_crash_note_data;
-    GLuint program = gh.program ? gles_glsl_host(gh.program) : 0;
+    GLuint program = gles_draw_program();
 
     n->draw_mode = mode;
     n->draw_count = count;
@@ -4106,6 +4274,38 @@ static GLenum gles_texture_object(uint32_t target)
 }
 
 /*
+ * Cap GL_TEXTURE_MAX_LEVEL at the highest level uploaded, so a texture keeps sampling what it was given whatever its
+ * min filter asks for (see the glTexImage2D case for why). Every upload that specifies a level calls it: plain,
+ * PVRTC and paletted alike. Fish Soccer's loader uploads its kick-burst sprite as one PVRTC level and never sets a
+ * filter, so it kept GL's default NEAREST_MIPMAP_LINEAR and, uncapped, drew as a white square (issue 34). Android's
+ * ES 1 context has no MAX_LEVEL; gles-host-rectangle.c.inc keeps it there and filters to match.
+ *
+ * An ES 1 texture with GL_GENERATE_MIPMAP on gets its whole chain from the level-0 upload, so it is complete: it is
+ * left uncapped (lifted to GL's default if an earlier upload capped it), or the cap would hide the chain it samples.
+ */
+static void gles_level_cap(uint32_t target, uint32_t level)
+{
+    GLenum object = gles_texture_object(target);
+    GLint cap = 0;
+
+    glGetTexParameteriv(object, GL_TEXTURE_MAX_LEVEL, &cap);
+    if (gh.api_version != 2 && object == GL_TEXTURE_2D) {
+        GLint generate = 0;
+
+        glGetTexParameteriv(object, GL_GENERATE_MIPMAP, &generate);
+        if (generate) {
+            if (cap != 1000) {
+                glTexParameteri(object, GL_TEXTURE_MAX_LEVEL, 1000);
+            }
+            return;
+        }
+    }
+    if ((GLint)level > cap || (level == 0 && (object == GL_TEXTURE_2D || cap == 1000))) {
+        glTexParameteri(object, GL_TEXTURE_MAX_LEVEL, (GLint)level);
+    }
+}
+
+/*
  * EXT_texture_filter_anisotropic on a desktop host without it. The front end lists the extension for every guest GPU,
  * and iOS 10's CoreAnimation sets 8 on its layer textures, but a host without it (Mesa 20.3's llvmpipe, Debian 11's)
  * refuses TEXTURE_MAX_ANISOTROPY with INVALID_ENUM, which reached the guest's glGetError: Zombie Crisis 3D took such
@@ -4253,9 +4453,7 @@ static void gles_debug_texture(GLenum target)
         glTexImage2D(faces == 6 ? GL_TEXTURE_CUBE_MAP_POSITIVE_X + f : target, 0, GL_RGBA,
                      1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, magenta);
     }
-#ifndef GLES_HOST_EGL_ES
     glTexParameteri(object, GL_TEXTURE_MAX_LEVEL, 0);
-#endif
     while (glGetError() != GL_NO_ERROR) {
         /* the guest's error is the refusal's, not this paint's */
     }
@@ -5480,13 +5678,16 @@ static float gles_f(uint32_t bits)
 /* A guest buffer big enough to matter is a few MB of geometry; anything past
  * this is a corrupt size, and g_malloc aborts QEMU rather than failing. */
 #define GLES_MAX_BUFFER_BYTES ((size_t)64 * 1024 * 1024)
+/* What a buffer object costs before its data (the GLESBuffer and its table slot, roughly), charged to the budget:
+ * a bind of any name creates one, so the names alone would otherwise grow the host without bound. */
+#define GLES_BUFFER_OBJECT_BYTES 128
 
 static void gles_buffer_destroy(gpointer p)
 {
     GLESBuffer *b = p;
 
     if (b && !--b->refs) {
-        gles_buffer_bytes -= b->size;
+        gles_buffer_bytes -= b->size + GLES_BUFFER_OBJECT_BYTES;
         g_free(b->data);
         g_free(b);
     }
@@ -5519,6 +5720,11 @@ static GLESBuffer *gles_buffer_intern(uint32_t name)
     }
     b = g_hash_table_lookup(gh.buffers, GUINT_TO_POINTER(name));
     if (!b) {
+        if (!gles_budget_ok(0, GLES_BUFFER_OBJECT_BYTES)) {
+            gles_refuse("cap:buffers");
+            return NULL;                /* bound as 0, as GL_OUT_OF_MEMORY leaves it */
+        }
+        gles_buffer_bytes += GLES_BUFFER_OBJECT_BYTES;
         b = g_new0(GLESBuffer, 1);
         b->name = name;
         b->refs = 1;
@@ -5941,13 +6147,11 @@ static int64_t gles_generate_mipmap(uint32_t target)
         return gles_reject(GL_INVALID_ENUM);
     }
     gles_texture_begin();
-    /* The level-0 upload capped MAX_LEVEL at 0 (below); desktop GL generates and samples no level past the cap,
+    /* The level-0 upload capped MAX_LEVEL at 0 (gles_level_cap); GL generates and samples no level past the cap,
      * so lift it to GL's default: the chain this makes is complete. */
-#ifndef GLES_HOST_EGL_ES
     GLESPVRTC *storage = target == GL_TEXTURE_2D ? gles_pvrtc_texture(false) : NULL;
     glTexParameteri(target, GL_TEXTURE_MAX_LEVEL,
                     storage && storage->immutable_levels ? storage->immutable_levels - 1 : 1000);
-#endif
     glGenerateMipmapEXT(target);
     GLenum error = glGetError();
     if (error) {
@@ -6035,7 +6239,11 @@ static int64_t gles_pvrtc_upload(CPUState *cpu, uint32_t target, uint32_t level,
         GLenum internal = (format == PVRTC_RGB_2BPP || format == PVRTC_RGB_4BPP) ? GL_RGB : GL_RGBA;
         glTexImage2D(target, level, internal, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, dst);
     }
-    return gles_texture_end(target, level, (GLESPVRTCLevel){ w, h, format });
+    if (gles_texture_end(target, level, (GLESPVRTCLevel){w, h, format}))
+        return -1;
+    if (!replace)
+        gles_level_cap(target, level);
+    return 0;
 }
 
 /* IOSurface-backed textures are aliases of guest memory. Upload on bind;
@@ -6755,16 +6963,34 @@ static bool gles_dirty_batch(void)
     return on;
 }
 
+/* The RAM offsets [*lo, *hi) of the block holding RAM offset `ram`: blocks can lie back to back in the offsets. */
+static void gles_ram_block_range(ram_addr_t ram, ram_addr_t *lo, ram_addr_t *hi)
+{
+    ram_addr_t offset;
+
+    WITH_RCU_READ_LOCK_GUARD() {
+        RAMBlock *rb = qemu_ram_block_from_host(qemu_map_ram_ptr(NULL, ram), false, &offset);
+        *lo = qemu_ram_get_offset(rb);
+        *hi = *lo + qemu_ram_get_used_length(rb);
+    }
+}
+
 /* Whether any of `s`'s pages was written since its texture was uploaded. */
 static bool gles_surface_changed(GLESSurface *s)
 {
     bool changed = !s->npages;
     g_autofree ram_addr_t *start = NULL, *len = NULL;  /* the runs cleared, re-armed in one walk below */
     unsigned ncleared = 0;
+    ram_addr_t blk_lo = 1, blk_hi = 0;  /* the last block looked up: a surface's runs are nearly always in DRAM */
 
     for (unsigned i = 0, j; i < s->npages; i = j) {
-        /* one bitmap scan per physically contiguous run */
-        for (j = i + 1; j < s->npages && s->pages[j] == s->pages[j - 1] + TARGET_PAGE_SIZE; j++) {
+        /* one bitmap scan per physically contiguous run, inside one RAM block: a clear may not cross one (the
+         * guest can map DRAM's last page and the next block's first at consecutive addresses) */
+        if (s->pages[i] < blk_lo || s->pages[i] >= blk_hi) {
+            gles_ram_block_range(s->pages[i], &blk_lo, &blk_hi);
+        }
+        for (j = i + 1; j < s->npages && s->pages[j] == s->pages[j - 1] + TARGET_PAGE_SIZE && s->pages[j] < blk_hi;
+             j++) {
         }
         bool any = false;
 
@@ -7625,7 +7851,7 @@ static bool gles_refresh_surfaces_1(CPUState *cpu)
              * whatever is bound (no glEnable), so every bound surface counts.
              * Checking the enable under ES 2.0 left CoreAnimation's in-place
              * IOSurface updates (the slide-to-unlock shimmer) un-refreshed. */
-            if (!gh.program && !glIsEnabled(targets[t])) continue;
+            if (!gles_draw_program() && !glIsEnabled(targets[t])) continue;
             glGetIntegerv(bindings[t], &name);
             if (!name || name == attachment) continue;
 #ifdef GLES_HOST_EGL_ES
@@ -7685,6 +7911,59 @@ static char *gles_es2_string(CPUState *cpu, uint32_t ptr, int32_t len)
 
 #include "gles-framebuffer-fetch.h"
 static GLuint gles_glsl_host(uint32_t guest);
+/* Bind attribute locations preserved by gles_glsl_layout_locations() from GLSL ES
+ * EXT_separate_shader_objects layout(location = N) qualifiers, which desktop
+ * GLSL 1.20, ANGLE and Mesa's ES compiler reject. Per the extension spec,
+ * layout(location) overrides any prior glBindAttribLocation(). Every host. */
+static void gles_bind_layout_locations(GLuint program)
+{
+    GLuint shaders[16];
+    GLsizei count = 0;
+    glGetAttachedShaders(program, ARRAY_SIZE(shaders), &count, shaders);
+    for (GLsizei i = 0; i < count; i++) {
+        GLint type = 0;
+        glGetShaderiv(shaders[i], GL_SHADER_TYPE, &type);
+        if (type != GL_VERTEX_SHADER) {
+            continue;
+        }
+        GLint length = 0;
+        glGetShaderiv(shaders[i], GL_SHADER_SOURCE_LENGTH, &length);
+        if (length <= 0 || length > GLES_MAX_STRING * 2) {
+            continue;
+        }
+        g_autofree char *source = g_malloc0(length + 1);
+        glGetShaderSource(shaders[i], length, NULL, source);
+        if (!strstr(source, "/*qemu_loc=")) {
+            continue;
+        }
+        GRegex *re = g_regex_new(
+            "(?:/\\*qemu_loc=([0-9]+)\\*/[ \\t\\r\\n]*attribute"
+            "|attribute[ \\t\\r\\n]+/\\*qemu_loc=([0-9]+)\\*/)"
+            "[ \\t\\r\\n]+(?:(?:lowp|mediump|highp)[ \\t\\r\\n]+)?"
+            "[A-Za-z_][A-Za-z0-9_]*[ \\t\\r\\n]+([A-Za-z_][A-Za-z0-9_]*)",
+            0, 0, NULL);
+        GMatchInfo *mi = NULL;
+        for (g_regex_match(re, source, 0, &mi);
+             g_match_info_matches(mi);
+             g_match_info_next(mi, NULL)) {
+            g_autofree char *loc_s = g_match_info_fetch(mi, 1);
+            if (!loc_s || !loc_s[0]) {
+                g_free(loc_s);
+                loc_s = g_match_info_fetch(mi, 2);
+            }
+            g_autofree char *name = g_match_info_fetch(mi, 3);
+            if (loc_s && loc_s[0] && name && name[0]) {
+                unsigned long loc = strtoul(loc_s, NULL, 10);
+                if (loc < GLES_MAX_ATTRIBS) {
+                    glBindAttribLocation(program, (GLuint)loc, name);
+                }
+            }
+        }
+        g_match_info_free(mi);
+        g_regex_unref(re);
+    }
+}
+
 #if !defined(GLES_HOST_EAGL) && !defined(GLES_HOST_ANGLE)
 #include "gles-clip-distance.h"
 
@@ -7692,6 +7971,7 @@ static GLuint gles_glsl_host(uint32_t guest);
  * attributes/uniforms. An unsupported capture link falls back to normal link. */
 static void gles_link_program(GLuint program)
 {
+    gles_bind_layout_locations(program);
     bool capture = false;
     if (gles_fetch_capture_supported()) {
         GLuint shaders[16];
@@ -7845,6 +8125,113 @@ static char *gles_glsl_hoist_extensions(const char *src)
     return g_string_free(out, false);
 }
 
+/*
+ * Stray tokens after #else and #endif, blanked. GLSL ES 1.00 allows only a comment after either. Mesa, NVIDIA and
+ * Adreno refuse the compile; C preprocessors only warn, and Apple's compiler must have taken it, since Backstab
+ * shipped its Glitch engine's textured fragment shader with `#endif]`. With that shader
+ * failed, every glyph quad of the game's text and minimap drew a pink outline (GitHub issue 40). Each stray character
+ * becomes a space, so compile errors keep their lines and columns; comments stay. NULL when nothing changes.
+ */
+static char *gles_glsl_trim_directives(const char *src)
+{
+    char *out = NULL;
+    bool comment = false;
+
+    for (const char *p = src; *p;) {
+        const char *eol = strchr(p, '\n');
+        const char *end = eol ? eol : p + strlen(p);
+        const char *t = p;
+
+        for (;;) {                              /* blanks and whole comments before a '#' */
+            if (comment) {
+                while (t + 1 < end && !(t[0] == '*' && t[1] == '/')) {
+                    t++;
+                }
+                if (t + 1 >= end) {
+                    t = end;
+                    break;
+                }
+                comment = false;
+                t += 2;
+            }
+            while (t < end && g_ascii_isspace(*t)) {
+                t++;
+            }
+            if (t + 1 < end && t[0] == '/' && t[1] == '*') {
+                comment = true;
+                t += 2;
+                continue;
+            }
+            break;
+        }
+        if (t < end && *t == '#') {
+            const char *d = t + 1, *w;
+
+            while (d < end && (*d == ' ' || *d == '\t')) {
+                d++;
+            }
+            w = d;
+            while (w < end && (g_ascii_isalnum(*w) || *w == '_')) {
+                w++;
+            }
+            if ((w - d == 4 && !strncmp(d, "else", 4)) || (w - d == 5 && !strncmp(d, "endif", 5))) {
+                for (t = w; t < end; t++) {
+                    if (comment) {
+                        if (t + 1 < end && t[0] == '*' && t[1] == '/') {
+                            comment = false;
+                            t++;
+                        }
+                    } else if (t + 1 < end && t[0] == '/' && t[1] == '/') {
+                        break;
+                    } else if (t + 1 < end && t[0] == '/' && t[1] == '*') {
+                        comment = true;
+                        t++;
+                    } else if (!g_ascii_isspace(*t)) {
+                        if (!out) {
+                            out = g_strdup(src);
+                        }
+                        out[t - src] = ' ';
+                    }
+                }
+                p = eol ? eol + 1 : end;
+                continue;
+            }
+        }
+        gles_glsl_scan(t, end, &comment);
+        p = eol ? eol + 1 : end;
+    }
+    return out;
+}
+
+/*
+ * EXT_separate_shader_objects allows layout(location = N) on vertex attributes in GLSL ES 1.00 (iOS 10's system
+ * shaders use it: the Siri waveform). Desktop GLSL 1.20 rejects it, and so do ANGLE and Mesa's ES compiler though
+ * they list the extension (native Adreno takes it). Each location is kept in a comment, which
+ * gles_bind_layout_locations() binds before the link, and the #extension line is blanked (line numbers kept), also
+ * in a shader with no layout: Adreno doesn't list the extension, so `: require` would fail there. ES 3 shaders, where
+ * layout is the language's own, are left alone.
+ */
+static void gles_glsl_layout_locations(GString *out)
+{
+    if ((!strstr(out->str, "layout") && !strstr(out->str, "GL_EXT_separate_shader_objects")) ||
+        strstr(out->str, "#version 3")) {
+        return;
+    }
+    GRegex *ext = g_regex_new("(?m)^[ \\t]*#[ \\t]*extension[ \\t]+GL_EXT_separate_shader_objects\\b[^\\n]*",
+                              0, 0, NULL);
+    g_autofree char *stripped = g_regex_replace_literal(ext, out->str, out->len, 0, "", 0, NULL);
+    g_regex_unref(ext);
+    GRegex *layout_loc = g_regex_new(
+        "\\blayout[ \\t]*\\([ \\t]*location[ \\t]*=[ \\t]*([0-9]+)[ \\t]*\\)[ \\t]*",
+        0, 0, NULL);
+    g_autofree char *rewritten = stripped ? g_regex_replace(
+        layout_loc, stripped, -1, 0, "/*qemu_loc=\\1*/ ", 0, NULL) : NULL;
+    g_regex_unref(layout_loc);
+    if (rewritten) {
+        g_string_assign(out, rewritten);
+    }
+}
+
 /* ES GLSL 1.00 -> desktop GLSL 1.20: drop #version and precision statements,
  * and define the precision qualifiers away.
  *
@@ -7856,7 +8243,10 @@ static char *gles_glsl_hoist_extensions(const char *src)
 static char *gles_es2_glsl(const char *src)
 {
 #ifdef GLES_HOST_EGL_ES
-    return g_strdup(src);
+    GString *es = g_string_new(src);     /* the driver's own GLSL ES, but for the attribute locations */
+
+    gles_glsl_layout_locations(es);
+    return g_string_free(es, false);
 #else
     /* The extension permits redeclaring the built-in for precision. Some
      * shader generators emit that declaration even without any clip output.
@@ -7902,6 +8292,7 @@ static char *gles_es2_glsl(const char *src)
         if (!strncmp(t, "#version", 8) ||
             (!strncmp(t, "#extension", 10) &&       /* dFdx/dFdy/fwidth are core in GLSL 1.20, which knows no OES name */
              (g_strstr_len(t, p + n - t, "GL_OES_standard_derivatives") ||
+              g_strstr_len(t, p + n - t, "GL_EXT_separate_shader_objects") ||
               (g_strstr_len(t, p + n - t, "GL_APPLE_clip_distance") &&
                !strstr(src, "gl_ClipDistance"))))) {
             g_string_append_c(out, '\n');           /* keep line numbers */
@@ -7918,6 +8309,7 @@ static char *gles_es2_glsl(const char *src)
         p += n;
     }
     g_string_free(es, true);
+    gles_glsl_layout_locations(out);
     if (!strstr(src, "gl_ClipDistance") && strstr(src, "GL_APPLE_clip_distance")) {
         g_string_replace(out, "GL_APPLE_clip_distance", "QEMU_APPLE_clip_distance", 0);
         g_string_insert(out, strlen("#version 120\n"), "#define QEMU_APPLE_clip_distance 1\n");
@@ -8601,7 +8993,7 @@ static int64_t gles_es2_draw(CPUState *cpu, bool elements, const uint32_t *a)
         return -1;
     }
 #if !defined(GLES_HOST_EAGL) && !defined(GLES_HOST_ANGLE)
-    GLESFetchProgram *clip = gles_fetch_program(gles_glsl_host(gh.program));
+    GLESFetchProgram *clip = gles_fetch_program(gles_draw_program());
     if (clip && clip->clip[0] >= 0 && gh.clip_enabled) {
         GLint samples = 0; glGetIntegerv(GL_SAMPLES, &samples);
         if (samples > 1) {
@@ -8672,9 +9064,9 @@ static int64_t gles_es2_draw(CPUState *cpu, bool elements, const uint32_t *a)
         /* an attribute page is being faulted in: the call is reissued */
     }
 #if !defined(GLES_HOST_EAGL) && !defined(GLES_HOST_ANGLE)
-    else if (gles_fetch_program(gles_glsl_host(gh.program)) &&
-             gles_fetch_program(gles_glsl_host(gh.program))->sampler >= 0) {
-        if (!gles_fetch_draw(gles_fetch_program(gles_glsl_host(gh.program)), mode, count, idx, isz)) {
+    else if (gles_fetch_program(gles_draw_program()) &&
+             gles_fetch_program(gles_draw_program())->sampler >= 0) {
+        if (!gles_fetch_draw(gles_fetch_program(gles_draw_program()), mode, count, idx, isz)) {
             gles_reject(GL_OUT_OF_MEMORY);
         }
     }
@@ -8826,8 +9218,8 @@ static GHashTable **gles_uloc_table(void)
 }
 
 /* The guest's own text of each shader, for glGetShaderSource and SHADER_SOURCE_LENGTH: the host holds the text after
- * gles_glsl_hoist_extensions and, on the desktop, the GLSL 1.20 translation. Not in snapshots, so a restored shader
- * answers with the host's text. */
+ * gles_glsl_trim_directives, gles_glsl_hoist_extensions and, on the desktop, the GLSL 1.20 translation. Not in
+ * snapshots, so a restored shader answers with the host's text. */
 static GHashTable **gles_glsl_source_table(void)
 {
     return gh.group ? &gh.group->glsl_source : &gh.glsl_source;
@@ -8908,6 +9300,8 @@ static GLint gles_uloc_guest(uint32_t program, GLint host)
 static bool gles_es2_call(CPUState *cpu, uint32_t slot, uint32_t argc,
                           const uint32_t *ga, int64_t *r);
 
+#include "gles-separate-shaders.h"
+
 /* EXT_separate_shader_objects also permits direct updates of ordinary linked
  * programs. The legacy host has no glProgramUniform, so bind only around the
  * existing uniform dispatcher, including its guest-location and memory checks. */
@@ -8927,6 +9321,12 @@ static bool gles_program_uniform(CPUState *cpu, uint32_t slot, uint32_t argc,
         *r = gles_reject(GL_INVALID_OPERATION);
         return true;
     }
+    if (gles_sso_on() && a[0] != gh.program && gles_sso_linked(a[0])) {
+        /* A separable program's value waits for its pipeline's draw (gles-separate-shaders.h). */
+        gles_sso_note(cpu, a[0], ordinary[slot - 892], a + 1, true);
+        *r = 0;
+        return true;
+    }
     GLint previous;
     glGetIntegerv(GL_CURRENT_PROGRAM, &previous);
     uint32_t guest_previous = gh.program;
@@ -8942,6 +9342,41 @@ static bool gles_program_uniform(CPUState *cpu, uint32_t slot, uint32_t argc,
 #include "gles-queries.h"
 #endif
 
+/* EXT_debug_label (877-878) and EXT_debug_marker (879-881): iOS 10 frameworks
+ * and Unity/GLKit apps call these unconditionally without checking
+ * GL_EXTENSIONS. Treat them as no-ops (and return an empty label for
+ * glGetObjectLabelEXT per the spec) rather than refusing them. */
+static bool gles_debug_marker_call(CPUState *cpu, uint32_t slot, uint32_t argc,
+                                   const uint32_t *a, int64_t *r)
+{
+    switch (slot) {
+    case 877: /* glLabelObjectEXT(type, object, length, label) */
+    case 879: /* glInsertEventMarkerEXT(length, marker) */
+    case 880: /* glPushGroupMarkerEXT(length, marker) */
+    case 881: /* glPopGroupMarkerEXT() */
+        *r = 0;
+        return true;
+    case 878: { /* glGetObjectLabelEXT(type, object, bufSize, length, label) */
+        if (argc < 5 || (int32_t)a[2] < 0) {
+            *r = gles_reject(GL_INVALID_VALUE);
+            return true;
+        }
+        GLsizei zero = 0;
+        char nul = '\0';
+        if (a[3]) {
+            gles_es2_write(cpu, a[3], &zero, sizeof(zero));
+        }
+        if ((int32_t)a[2] > 0 && a[4]) {
+            gles_es2_write(cpu, a[4], &nul, 1);
+        }
+        *r = 0;
+        return true;
+    }
+    default:
+        return false;
+    }
+}
+
 /* The ES 2.0 slots. False means "not an ES 2.0 slot", for the caller's
  * unhandled-slot warning. */
 static bool gles_es2_call(CPUState *cpu, uint32_t slot, uint32_t argc,
@@ -8956,6 +9391,23 @@ static bool gles_es2_call(CPUState *cpu, uint32_t slot, uint32_t argc,
 #endif
     if (gles_program_uniform(cpu, slot, argc, ga, r)) {
         return true;
+    }
+    if (gles_sso_call(cpu, slot, argc, ga, r)) {
+        return true;
+    }
+    if (slot >= 602 && slot <= 620 && !gh.program && gh.pipeline_bound) {
+        /* No glUseProgram program: glUniform* sets the pipeline's active program's (EXT_separate_shader_objects). */
+        GLESSsoPipeline *pipeline = gles_sso_pipeline(gh.pipeline_bound);
+        if (!pipeline || !pipeline->active) {
+            *r = gles_reject(GL_INVALID_OPERATION);
+        } else {
+            gles_sso_note(cpu, pipeline->active, slot, ga, true);
+            *r = 0;
+        }
+        return true;
+    }
+    if (slot >= 602 && slot <= 620 && gh.program) {
+        gles_sso_note(cpu, gh.program, slot, ga, false);    /* a separable program's, for its pipelines */
     }
 
     memcpy(a, ga, MIN(argc, 10) * sizeof(*a));
@@ -9040,14 +9492,22 @@ static bool gles_es2_call(CPUState *cpu, uint32_t slot, uint32_t argc,
         uint32_t *next;
         GHashTable **t = gles_glsl_table(&next);
         if (!a[0]) break;
-        if (glIsProgram(a[0])) { gles_fetch_forget(a[0]); glDeleteProgram(a[0]); }
-        else glDeleteShader(a[0]);
+        if (glIsProgram(a[0])) {
+            gles_fetch_forget(a[0]);
+            gles_sso_forget_pairs(ga[0]);
+            if (*gles_sso_table()) g_hash_table_remove(*gles_sso_table(), GUINT_TO_POINTER(ga[0]));
+            glDeleteProgram(a[0]);
+        } else {
+            glDeleteShader(a[0]);
+        }
         g_hash_table_remove(*t, GUINT_TO_POINTER(ga[0]));
         if (*gles_uloc_table()) g_hash_table_remove(*gles_uloc_table(), GUINT_TO_POINTER(ga[0]));
         if (*gles_glsl_source_table()) g_hash_table_remove(*gles_glsl_source_table(), GUINT_TO_POINTER(ga[0]));
         break;
     }
-    case 593: glDetachShader(a[0], a[1]); break;
+    case 593:
+        if (!gles_sso_detach(ga[0], a[0], a[1])) glDetachShader(a[0], a[1]);
+        break;
     case 594: *r = gles_glsl_new(glCreateShader(a[0])); break;
     case 595: {                                 /* shader, count, char**, int* */
         g_autofree uint32_t *strs = gles_es2_fetch(cpu, a[2], a[1]);
@@ -9068,13 +9528,21 @@ static bool gles_es2_call(CPUState *cpu, uint32_t slot, uint32_t argc,
             }
             g_hash_table_insert(*sources, GUINT_TO_POINTER(ga[0]), g_strdup(src->str));
         }
-        g_autofree char *hoisted = gles_glsl_hoist ? gles_glsl_hoist_extensions(src->str) : NULL;
+        g_autofree char *trimmed = gles_glsl_trim ? gles_glsl_trim_directives(src->str) : NULL;
+        if (trimmed) {
+            fprintf(stderr, "[gles] ES2 shader %u: stray tokens after #else/#endif dropped\n", ga[0]);
+        }
+        const char *text = trimmed ? trimmed : src->str;
+        g_autofree char *hoisted = gles_glsl_hoist ? gles_glsl_hoist_extensions(text) : NULL;
         if (hoisted) {
             fprintf(stderr, "[gles] ES2 shader %u: late #extension moved to the top\n", ga[0]);
         }
-        g_autofree char *fetched = gles_es2_fetch_glsl(hoisted ? hoisted : src->str);
+        g_autofree char *fetched = gles_es2_fetch_glsl(hoisted ? hoisted : text);
 
         glsl = gles_es2_glsl(fetched);
+        if (strstr(glsl, "/*qemu_loc=") && !strstr(fetched, "/*qemu_loc=")) {
+            fprintf(stderr, "[gles] ES2 shader %u: layout(location) attributes bound at link\n", ga[0]);
+        }
 #if !defined(GLES_HOST_EAGL) && !defined(GLES_HOST_EGL_ES)
         GLint shader_type; glGetShaderiv(a[0], GL_SHADER_TYPE, &shader_type);
         if (shader_type == GL_VERTEX_SHADER) {
@@ -9109,15 +9577,19 @@ static bool gles_es2_call(CPUState *cpu, uint32_t slot, uint32_t argc,
         break;
     }
     case 597: *r = gles_glsl_new(glCreateProgram()); break;
-    case 598: glAttachShader(a[0], a[1]); break;
+    case 598:
+        if (!gles_sso_reattach(ga[0], a[1])) glAttachShader(a[0], a[1]);
+        break;
     case 599: {
         GLint ok = 0;
         if (*gles_uloc_table()) {   /* a fresh link: the guest queries anew */
             g_hash_table_remove(*gles_uloc_table(), GUINT_TO_POINTER(ga[0]));
         }
+        gles_sso_prelink(ga[0], a[0]);
 #if !defined(GLES_HOST_EAGL) && !defined(GLES_HOST_ANGLE)
         gles_link_program(a[0]);
 #else
+        gles_bind_layout_locations(a[0]);
         glLinkProgram(a[0]);
 #endif
         glGetProgramiv(a[0], GL_LINK_STATUS, &ok);
@@ -9132,6 +9604,7 @@ static bool gles_es2_call(CPUState *cpu, uint32_t slot, uint32_t argc,
         break;
     }
     case 600:                                      /* gh.program set above */
+        gles_sso_flush(ga[0]);
         gles_es2_use_program(a[0]);
         gh.fetch_sampler = a[0] ? glGetUniformLocation(a[0], "gles_fetch") : -1;
         gh.fetch_size = a[0] ? glGetUniformLocation(a[0], "gles_fetch_size") : -1;
@@ -9189,7 +9662,15 @@ static bool gles_es2_call(CPUState *cpu, uint32_t slot, uint32_t argc,
         GLint out = 0;
         const char *text = slot == 657 && a[1] == GL_SHADER_SOURCE_LENGTH ? gles_glsl_source(ga[0]) : NULL;
         if (slot == 657) glGetShaderiv(a[0], a[1], &out);
-        else glGetProgramiv(a[0], a[1], &out);
+        else if (a[1] == GLES_SSO_SEPARABLE && gles_sso_on() && a[0] && glIsProgram(a[0])) {
+            GLESSsoProgram *sso = gles_sso_program(ga[0], false);
+            out = sso && sso->separable;
+        } else glGetProgramiv(a[0], a[1], &out);
+        if (slot == 658 && a[1] == GL_ATTACHED_SHADERS && gles_sso_program(ga[0], false)) {
+            GLESSsoProgram *sso = gles_sso_program(ga[0], false);
+            /* the partner and the detached stages (gles-separate-shaders.h) are the bridge's */
+            out -= !!sso->partner + !!sso->hidden[0] + !!sso->hidden[1];
+        }
         if (text && a[0]) out = *text ? strlen(text) + 1 : 0;
         GLESFetchProgram *fetch = slot == 658 ? gles_fetch_program(a[0]) : NULL;
         if (fetch && a[1] == GL_ACTIVE_UNIFORMS) out = fetch->uniforms->len;
@@ -9202,8 +9683,19 @@ static bool gles_es2_call(CPUState *cpu, uint32_t slot, uint32_t argc,
     case 759: {                                 /* program, max, *count, shaders* */
         GLuint sh[16];
         GLsizei n = 0;
-        glGetAttachedShaders(a[0], MIN(a[1], 16), &n, sh);
-        for (GLsizei k = 0; k < n; k++) sh[k] = gles_glsl_guest(sh[k]);
+        GLESSsoProgram *sso = gles_sso_program(ga[0], false);
+        if ((GLsizei)a[1] < 0) { *r = gles_reject(GL_INVALID_VALUE); break; }
+        glGetAttachedShaders(a[0], 16, &n, sh);
+        for (GLsizei k = 0; k < n; k++) {
+            if (gles_sso_hides(sso, sh[k])) {   /* the bridge's (gles-separate-shaders.h) */
+                memmove(sh + k, sh + k + 1, (n - k - 1) * sizeof(*sh));
+                n--;
+                k--;
+                continue;
+            }
+            sh[k] = gles_glsl_guest(sh[k]);
+        }
+        n = MIN(n, (GLsizei)a[1]);
         if (a[2]) gles_es2_write(cpu, a[2], &n, 4);
         if (a[3] && n) gles_es2_write(cpu, a[3], sh, n * 4);
         break;
@@ -9581,6 +10073,9 @@ static int64_t gles_host_call_1(CPUState *cpu, uint32_t slot, uint32_t ctx,
         if (gh.program) {
             return gles_es2_draw(cpu, false, a);
         }
+        if (gh.pipeline_bound) {
+            return gles_sso_draw(cpu, false, a);
+        }
         if (!gh.vertex.enabled) {
             return 0;
         }
@@ -9618,6 +10113,9 @@ static int64_t gles_host_call_1(CPUState *cpu, uint32_t slot, uint32_t ctx,
 
         if (gh.program) {
             return gles_es2_draw(cpu, true, a);
+        }
+        if (gh.pipeline_bound) {
+            return gles_sso_draw(cpu, true, a);
         }
 
         /* With an ELEMENT_ARRAY_BUFFER bound, `indices` is an offset into it --
@@ -9891,19 +10389,9 @@ static int64_t gles_host_call_1(CPUState *cpu, uint32_t slot, uint32_t ctx,
          * (SpinningiPhoneApp's reflection map sampled as zero). Six faces
          * share that cap, so only a face's level 0 on a fresh cube (still at
          * GL's default of 1000) resets it; face-major mip uploads keep theirs.
+         * gles_level_cap does it, for the compressed uploads too.
          */
-#ifndef GLES_HOST_EGL_ES
-        {
-            GLenum object = gles_texture_object(target);
-            GLint cap = 0;
-
-            glGetTexParameteriv(object, GL_TEXTURE_MAX_LEVEL, &cap);
-            if ((GLint)level > cap ||
-                (level == 0 && (object == GL_TEXTURE_2D || cap == 1000))) {
-                glTexParameteri(object, GL_TEXTURE_MAX_LEVEL, (GLint)level);
-            }
-        }
-#endif
+        gles_level_cap(target, level);
         /*
          * What actually went INTO each texture, and whether it has the mip
          * chain its filter needs. A texture that samples black takes an entire
@@ -10063,6 +10551,7 @@ static int64_t gles_host_call_1(CPUState *cpu, uint32_t slot, uint32_t ctx,
                 glTexImage2D(target, lv, GL_RGBA, lw, lh, 0, GL_RGBA,
                              GL_UNSIGNED_BYTE, dst);
                 if (gles_texture_end(target, lv, (GLESPVRTCLevel){0})) return -1;
+                gles_level_cap(target, lv);
                 consumed += idx_bytes;
             }
             return 0;
@@ -10426,6 +10915,35 @@ static int64_t gles_host_call_1(CPUState *cpu, uint32_t slot, uint32_t ctx,
         return 1;
     }
 
+    /*
+     * OES_mapbuffer's third call: where the open mapping is, which is the guest storage glMapBuffer returned (the
+     * range's start for a range map, as ES 3 answers), or NULL while unmapped. Graveyard Shift maps its vertex
+     * buffer and then asks for the pointer here instead of keeping glMapBuffer's result; answered nothing, it wrote
+     * through NULL in memcpy as a level opened (issue 27).
+     */
+    case GLES_SLOT_GET_BUFFER_POINTERV: { /* target, pname, params */
+        GLESBuffer *b;
+        uint32_t v;
+
+        if (a[0] != GL_ARRAY_BUFFER && a[0] != GL_ELEMENT_ARRAY_BUFFER) {
+            return gles_reject(GL_INVALID_ENUM);
+        }
+        if (a[1] != 0x88BD) { /* BUFFER_MAP_POINTER_OES */
+            return gles_reject(GL_INVALID_ENUM);
+        }
+        if (!(b = gles_buffer_bound(a[0]))) {
+            return gles_reject(GL_INVALID_OPERATION);
+        }
+        v = b->map_va;
+        if (a[2] && gles_guest_rw(cpu, a[2], &v, sizeof(v), 1) != 0) {
+            return -1;
+        }
+        return 0;
+    }
+
+    case GLES_ID_glIsBuffer:                    /* buffer: a name some bind or glGenBuffers made a buffer */
+        return a[0] && gh.buffers && g_hash_table_contains(gh.buffers, GUINT_TO_POINTER(a[0]));
+
     case GLES_SLOT_GET_BUFFER_PARAMETERIV: {    /* target, pname, params */
         GLESBuffer *b = gles_buffer_bound(a[0]);
         uint32_t v;
@@ -10514,6 +11032,9 @@ static int64_t gles_host_call_1(CPUState *cpu, uint32_t slot, uint32_t ctx,
         case GL_UNPACK_ALIGNMENT:
             v.i[0] = gles_unpack();
             break;
+        case 0x8A16:    /* UNPACK_ROW_BYTES_APPLE: recorded at glPixelStorei, never forwarded */
+            v.i[0] = gh.unpack_row_bytes;
+            break;
         case GL_ARRAY_BUFFER_BINDING:
             v.i[0] = gh.array_buffer ? gh.array_buffer->name : 0;
             break;
@@ -10560,6 +11081,7 @@ static int64_t gles_host_call_1(CPUState *cpu, uint32_t slot, uint32_t ctx,
             break;
         }
         case 0x8B8D: v.i[0] = gh.program; break;    /* CURRENT_PROGRAM */
+        case GLES_SSO_BINDING: v.i[0] = gh.pipeline_bound; break;
         case 0x8DFA: v.i[0] = 1; break;             /* SHADER_COMPILER */
         case 0x8DF9: v.i[0] = 0; break;             /* NUM_SHADER_BINARY_FORMATS */
         /* MAX_SAMPLES_APPLE: 0, so an app that asks first keeps away from multisampling; one that doesn't (Unreal
@@ -10579,6 +11101,9 @@ static int64_t gles_host_call_1(CPUState *cpu, uint32_t slot, uint32_t ctx,
             }
             /* fall through */
         default:
+            if (gh.api_version != 2 && gles_client_array_get(pname, v.i)) {
+                break;
+            }
         forward:
             emulated = false;
             if (boolean) {
@@ -10840,15 +11365,21 @@ static int64_t gles_host_call_1(CPUState *cpu, uint32_t slot, uint32_t ctx,
         glCopyTexSubImage2D(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7]);
         gles_surface_forget(a[0]);
         return 0;
-    case GLES_SLOT_IS_ENABLED:
+    case GLES_SLOT_IS_ENABLED: {
+        bool array_on;
+
         if (a[0] == GL_MATRIX_PALETTE_OES && gh.api_version != 2) {
             return gh.palette_on;
+        }
+        if (gh.api_version != 2 && gles_client_array_enabled(a[0], &array_on)) {
+            return array_on;
         }
 #if !defined(GLES_HOST_EAGL) && !defined(GLES_HOST_ANGLE)
         if (gh.api_version == 2 && a[0] >= 0x3000 && a[0] < 0x3008)
             return !!(gh.clip_enabled & (1u << (a[0]-0x3000)));
 #endif
         return glIsEnabled(a[0]);
+    }
     case GLES_SLOT_IS_TEXTURE:
         return gles_guest_name_ok(a[0]) && glIsTexture(a[0]);
     case GLES_SLOT_LIGHT_MODELF:                /* pname, param */
@@ -11404,7 +11935,11 @@ static int64_t gles_host_call_1(CPUState *cpu, uint32_t slot, uint32_t ctx,
         } else {
             glGenFramebuffersEXT(n, ids);
         }
-        gles_guest_gen_low(ids, n, slot == GLES_SLOT_GEN_RENDERBUFFERS ? GLES_GEN_RENDERBUFFER : GLES_GEN_FRAMEBUFFER);
+        if (slot == GLES_SLOT_GEN_RENDERBUFFERS) {
+            gles_guest_gen_low(ids, n, GLES_GEN_RENDERBUFFER);
+        } else {
+            gles_guest_gen_framebuffers(ids, n);
+        }
         if (a[1] && n && gles_guest_rw(cpu, a[1], (uint8_t *)ids, n * sizeof(GLuint), 1) != 0) {
             gles_refuse("gen-write:%u", slot);
         }
@@ -11590,12 +12125,10 @@ static int64_t gles_host_call_1(CPUState *cpu, uint32_t slot, uint32_t ctx,
         } else {
             for (i = 0; i < n; i++) {
                 if (gh.fb_attach) g_hash_table_remove(gh.fb_attach, GUINT_TO_POINTER(ids[i]));
-                /* Never let the guest delete gh.fbo out from under the
-                 * present path by deleting the name that stands for it. */
-                if (g_hash_table_remove(gh.fbo_drawable,
-                                        GUINT_TO_POINTER(ids[i]))) {
-                    ids[i] = 0;
-                }
+                /* The name stops standing for the drawable. gh.fbo is in the private range and never this name, so
+                 * the host object deleted below is the guest's own (made when it bound the name), and the name is
+                 * free again for gles_guest_gen_framebuffers (issue 35: kept, it made the next one 3, not 1). */
+                g_hash_table_remove(gh.fbo_drawable, GUINT_TO_POINTER(ids[i]));
                 /* GL: deleting the bound framebuffer binds 0. Left pointing at the
                  * dead name, the next bind's surface sync asked the default
                  * framebuffer for COLOR_ATTACHMENT0 (INVALID_ENUM; 2.x CA's
@@ -11690,7 +12223,13 @@ static int64_t gles_host_call_1(CPUState *cpu, uint32_t slot, uint32_t ctx,
         return 0;
     }
 
-    default:
+    default: {
+        int64_t r;
+
+        /* No host GL behind these, so they answer in ES 1 contexts too (iOS's ES 1.1 has the extensions). */
+        if (gles_debug_marker_call(cpu, slot, argc, a, &r)) {
+            return r;
+        }
         /* On Android every ES2 core entry is NULL in an ES1 context's
          * dispatch (see gles_native_BlendEquation), so an ES2 slot from an
          * ES1 guest context would jump to address 0: it takes the unhandled
@@ -11699,7 +12238,6 @@ static int64_t gles_host_call_1(CPUState *cpu, uint32_t slot, uint32_t ctx,
         if (gh.api_version == 2)
 #endif
         {
-            int64_t r;
             if (gles_es2_call(cpu, slot, argc, a, &r)) {
                 return r;
             }
@@ -11723,6 +12261,7 @@ static int64_t gles_host_call_1(CPUState *cpu, uint32_t slot, uint32_t ctx,
         gles_reject(GL_INVALID_OPERATION);
         if (slot == GLES_ID_glDrawRangeElements) gles_debug_mark();     /* a draw that went nowhere */
         return 0;
+    }
     }
 }
 
@@ -11759,6 +12298,8 @@ static void gles_group_unref(GLESGroup *group)
     if (group->glsl_source) g_hash_table_destroy(group->glsl_source);
     if (group->uloc) g_hash_table_destroy(group->uloc);
     if (group->fetch_programs) g_hash_table_destroy(group->fetch_programs);
+    if (group->sso) g_hash_table_destroy(group->sso);
+    if (group->sso_pairs) g_hash_table_destroy(group->sso_pairs);
     if (group->anisotropy) g_hash_table_destroy(group->anisotropy);
     g_free(group);
 }
@@ -11793,6 +12334,9 @@ static void gles_context_free(GLESHost *state)
     if (state->glsl_source) g_hash_table_destroy(state->glsl_source);
     if (state->uloc) g_hash_table_destroy(state->uloc);
     if (state->fetch_programs) g_hash_table_destroy(state->fetch_programs);
+    if (state->sso) g_hash_table_destroy(state->sso);
+    if (state->sso_pairs) g_hash_table_destroy(state->sso_pairs);
+    if (state->pipelines) g_hash_table_destroy(state->pipelines);
     if (state->anisotropy) g_hash_table_destroy(state->anisotropy);
     if (state->cgl) {
         gles_context_delete_objects(state);
@@ -12039,8 +12583,8 @@ static int64_t gles_context_operation(unsigned slot, unsigned ctx, unsigned argc
 }
 
 static void gles_drop_all(void);
-#if defined(GLES_HOST_ANGLE) || defined(GLES_HOST_EGL)
-static void gles_snapshot_register(void) {} /* migration blocker is held for live EGL state */
+#if defined(GLES_HOST_ANGLE)
+static void gles_snapshot_register(void) {} /* migration blocker is held for live native GLES state */
 #else
 #include "gles-host-snapshot.c.inc"
 #endif
@@ -12080,6 +12624,9 @@ void gles_host_reset(void)
 {
 #if !defined(GLES_HOST_EAGL) || defined(GLES_HOST_ANGLE) || defined(GLES_HOST_EGL)
     gles_snapshot_register();
+#if defined(GLES_HOST_EGL) || defined(GLES_HOST_WGL)
+    gles_fences_register();
+#endif
     gles_queue_run(gles_drop_all_1, NULL);
     gles_queue_forget();
 #endif
@@ -12367,9 +12914,18 @@ static int64_t gles_host_call_impl(CPUState *cpu, uint32_t slot, uint32_t ctx,
  * the first flush, then 5 s in a row under 1 MB/s, sampled at presents -- a second flush packs the
  * steady-state code together. Poco F3, Jetpack Joyride, 30 s of play, interleaved pairs, a fixed-time
  * flush in the menu after loading or in play: 29.3 -> 31.4 fps. Gives up 120 s after the first flush.
+ *
+ * The first-frame flush itself now waits for the same moment (LT_FLUSH_DEFER=off flushes at the
+ * first frame again): an app's first frame often comes in the middle of its launch (Unity's splash,
+ * a launch image), and retranslating everything there slowed the launch that iOS's 20 s watchdog
+ * times. Boomblastica on a desktop slowed to about half speed: launch to its OpenFeint start 15-17 s
+ * and one watchdog kill in six launches, against 11-16 s and none without that flush (issue 24). The
+ * settle flush empties the cache again anyway, so the steady state is the same. A deferred flush that
+ * never sees translation settle still empties the cache when it gives up.
  */
 static struct {
     bool pending;
+    bool deferred;          /* the first-frame flush is still to come: flush on giving up too */
     int64_t start, next;
     size_t base, last;
     int quiet;
@@ -12389,7 +12945,7 @@ static void gles_flush_code_settle(CPUState *cpu, int64_t now)
         log = getenv("LT_FLUSH_SETTLE_LOG") != NULL;
         min_growth = (mb ? atoi(mb) : 16) * MiB;
     }
-    if (!on || !gles_settle.pending || now < gles_settle.next) {
+    if ((!on && !gles_settle.deferred) || !gles_settle.pending || now < gles_settle.next) {
         return;
     }
     gles_settle.next = now + NANOSECONDS_PER_SECOND;
@@ -12407,25 +12963,33 @@ static void gles_flush_code_settle(CPUState *cpu, int64_t now)
     gles_settle.last = size;
     if (gles_settle.quiet >= 5) {
         gles_settle.pending = false;
-        info_report("gles: the app has loaded: emptying the code cache again (%zu MB, %.0f s after "
-                    "its first frame)", size / MiB, (now - gles_settle.start) / 1e9);
+        info_report("gles: the app has loaded: emptying the code cache%s (%zu MB, %.0f s after "
+                    "its first frame)", gles_settle.deferred ? "" : " again", size / MiB,
+                    (now - gles_settle.start) / 1e9);
         queue_tb_flush(cpu);
     } else if (now - gles_settle.start > 120 * NANOSECONDS_PER_SECOND) {
         gles_settle.pending = false;
+        if (gles_settle.deferred) {
+            info_report("gles: the app never settled: emptying the code cache %.0f s after its "
+                        "first frame (%zu MB)", (now - gles_settle.start) / 1e9, size / MiB);
+            queue_tb_flush(cpu);
+        }
     }
 }
 
 static void gles_flush_code_on_app(CPUState *cpu, uint32_t ctx)
 {
-    static int on = -1;
+    static int on = -1, defer;
     static uint32_t last_ctx;
     static int64_t last_ns;
     int64_t now;
 
     if (on < 0) {
         const char *v = getenv("LT_FLUSH_ON_APP");
+        const char *d = getenv("LT_FLUSH_DEFER");
 
         on = tcg_enabled() && (!v || (strcmp(v, "0") && strcmp(v, "off")));
+        defer = !d || (strcmp(d, "0") && strcmp(d, "off"));
     }
     if (!on) {
         return;
@@ -12440,14 +13004,22 @@ static void gles_flush_code_on_app(CPUState *cpu, uint32_t ctx)
         return;
     }
     last_ns = now;
+    gles_settle.pending = true;
+    gles_settle.deferred = defer;
+    gles_settle.start = now;
+    gles_settle.next = now + NANOSECONDS_PER_SECOND;
+    gles_settle.quiet = 0;
+    if (defer) {
+        /* Settled = LT_FLUSH_SETTLE_MB translated since now, then quiet. */
+        gles_settle.base = gles_settle.last = tcg_code_size();
+        info_report("gles: a new app's first frame: the code cache (%zu MB) is emptied once it "
+                    "has loaded", tcg_code_size() / MiB);
+        return;
+    }
     info_report("gles: a new app's first frame: emptying the code cache (%zu MB)",
                 tcg_code_size() / MiB);
     queue_tb_flush(cpu);
-    gles_settle.pending = true;
-    gles_settle.start = now;
-    gles_settle.next = now + NANOSECONDS_PER_SECOND;
     gles_settle.base = gles_settle.last = 0;
-    gles_settle.quiet = 0;
 }
 
 #include "gles-host-queue.c.inc"

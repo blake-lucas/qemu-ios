@@ -197,6 +197,23 @@ QemuIosSnapshotStatus qemu_ios_snapshot_status(char *errbuf, unsigned long errle
  * (qemu_ios_set_foreground(true) is the only other thing that restarts it). */
 void qemu_ios_snapshot_resume(void);
 
+/*
+ * Save states: the whole machine to a stream the host writes where it likes, and back (qemu-ios-ui.c, "save states").
+ * Blocking; call from a host thread, never the engine's. 0, or a negative errno with the reason in err.
+ *
+ * _save stops the guest and leaves it stopped, so the host can copy the device's storage while it agrees with the
+ * saved RAM; _resume then restarts it if it was running (always: even if it was not). _load goes into a machine
+ * started with -S over the saved storage, before it has run, and leaves it stopped for _resume(true).
+ * _ram_bytes: the machine's RAM in bytes, for a save's progress estimate (zero pages take almost no stream).
+ * write returns 0 or a negative errno; read returns the bytes read (0 at the end) or a negative errno.
+ */
+typedef int (*QemuIosStateWrite)(void *opaque, const void *buf, size_t len);
+typedef long (*QemuIosStateRead)(void *opaque, void *buf, size_t len);
+int qemu_ios_state_save(QemuIosStateWrite write, void *opaque, char *err, unsigned long errlen);
+int qemu_ios_state_load(QemuIosStateRead read, void *opaque, char *err, unsigned long errlen);
+void qemu_ios_state_resume(bool always);
+uint64_t qemu_ios_state_ram_bytes(void);
+
 /* Portable extension 1.0. Existing qemu_ios API 2.2 remains unchanged.
  * Caller owns all structs/buffers. Calls may originate on the host thread;
  * queued input executes on the engine thread. One engine per process. */
@@ -207,6 +224,8 @@ void qemu_ios_snapshot_resume(void);
 #define QEMU_IOS_CAP_MULTITOUCH (1ull << 2)
 #define QEMU_IOS_CAP_FRAME_COPY (1ull << 3)
 #define QEMU_IOS_CAP_HEADPHONES (1ull << 4)
+/* qemu_ios_portable_hardware_keyboard / qemu_ios_portable_key: the board runs a USB host controller beside its device side */
+#define QEMU_IOS_CAP_USB_KEYBOARD (1ull << 5)
 #define QEMU_IOS_TOUCH_CANCEL 3
 #define QEMU_IOS_MOTION_ACCEL 1u
 #define QEMU_IOS_MOTION_GYRO 2u
@@ -268,6 +287,17 @@ int qemu_ios_portable_input_status(uint64_t id);
 /* Release all owned touch/buttons and clear live motion, including paused VM. */
 int qemu_ios_portable_cancel_input(void);
 int qemu_ios_portable_motion(const QemuIosPortableMotion *sample);
+/* Plug the host keyboard into the guest as a USB HID keyboard, or take it out (boards with
+ * QEMU_IOS_CAP_USB_KEYBOARD; UNSUPPORTED elsewhere). Returns QUEUED: the machine does it on its own thread. iOS hides
+ * its on-screen keyboard while one is plugged in, so plug it in only while the host types. Called from a host thread
+ * it returns once the machine has done it (3 s at most). A save state taken while the keyboard is plugged in does not
+ * load into a machine without it: take it out first. */
+int qemu_ios_portable_hardware_keyboard(bool attached);
+/* One key of that keyboard, by USB HID usage (page 7: 0x04 A .. 0x1d Z, 0x1e 1 .. 0x27 0, 0x28 Return, 0x2a Backspace,
+ * 0x2b Tab, 0x2c Space, 0x4f..0x52 the arrows, 0xe0..0xe7 Ctrl, Shift, Alt, Cmd and their right-hand twins), pressed
+ * or released. Events keep their order and wait their turn (the guest reads one every 10 ms); NOT_READY while no
+ * keyboard is plugged in, BUSY when 1024 wait already. iOS reads usages as a US keyboard's keys. */
+int qemu_ios_portable_key(uint32_t usage, bool down);
 
 /* Battery and cellular, the two fake drives an app's own menu offers. Both answer
  * false when the machine has neither the property nor the object, so a caller can

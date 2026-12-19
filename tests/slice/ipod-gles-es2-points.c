@@ -5,7 +5,7 @@
  * system drew single dots. The vertex shader below asks for 16-pixel points; the fragment shader paints
  * gl_PointCoord.
  *
- * SLICE hw/arm/gles-host.c fn gles_es2_glsl gles_es2_use_program
+ * SLICE hw/arm/gles-host.c fn gles_glsl_layout_locations gles_es2_glsl gles_es2_use_program
  * CFLAGS -Wno-deprecated-declarations -framework OpenGL
  * PKG glib-2.0
  */

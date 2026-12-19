@@ -8,7 +8,7 @@
  * A shader that asks for OES_standard_derivatives (which the SGX reports) compiles too: GLSL 1.20 has dFdx, dFdy
  * and fwidth in its core and no OES extension of that name, so a `require` of it failed the compile.
  *
- * SLICE hw/arm/gles-host.c fn gles_es2_glsl gles_es2_use_program
+ * SLICE hw/arm/gles-host.c fn gles_glsl_layout_locations gles_es2_glsl gles_es2_use_program
  * CFLAGS -Wno-deprecated-declarations -framework OpenGL
  * PKG glib-2.0
  */

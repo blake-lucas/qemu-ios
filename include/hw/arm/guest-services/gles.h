@@ -295,6 +295,7 @@ static inline const char *gles_id_name(uint32_t id)
 #define GLES_SLOT_MAP_BUFFER                   GLES_ID_glMapBuffer
 #define GLES_SLOT_UNMAP_BUFFER                 GLES_ID_glUnmapBuffer
 #define GLES_SLOT_GET_BUFFER_PARAMETERIV       GLES_ID_glGetBufferParameteriv
+#define GLES_SLOT_GET_BUFFER_POINTERV          GLES_ID_glGetBufferPointerv
 
 /* OES framebuffer-object entry points. EAGL uses these itself inside
  * -renderbufferStorage:fromDrawable:, so a real CAEAGLLayer client cannot get
@@ -455,6 +456,8 @@ extern __thread int (*gles_guest_rw_hook)(vaddr va, void *buf, size_t len, bool 
  * possibly copied part, when a page needs the full path (not plain RAM in the TLB, unmapped, not permitted). */
 bool guest_rw_ram(CPUState *cpu, uint64_t va, uint8_t *buf, size_t len, bool write);
 bool gles_guest_fault_pending(void);
+/* Drops the fault a failed gles_guest_rw left pending, for a read that was a guess (the GL thread's read ahead). */
+void gles_guest_fault_cancel(void);
 /* Host-only native draw sections: no guest memory accesses, GL reentry, or
  * migration/reset callbacks. The guest executor remains serialized while the
  * BQL is released. Pair begin/end on the same vCPU thread. */

@@ -116,6 +116,11 @@ static unsigned be32(const unsigned char *p) {
     return (unsigned)p[0] << 24 | p[1] << 16 | p[2] << 8 | p[3];
 }
 
+// Load commands are the app's to lay out: a cmdsize that isn't a multiple of 4 leaves the next one unaligned.
+static unsigned le32(const unsigned char *p) {
+    return (unsigned)p[3] << 24 | p[2] << 16 | p[1] << 8 | p[0];
+}
+
 /* Fat apps may put ARM64 first (Pages 2.0 does). This emulator's installd
  * needs the supported 32-bit ARM slice's signing metadata. */
 static long appsync_arm32_slice(const unsigned char *header, unsigned size) {
@@ -143,6 +148,38 @@ extern CFTypeRef CFDictionaryGetValue(CFDictionaryRef, const void *);
 extern unsigned long CFStringGetTypeID(void);
 extern int snprintf(char *, unsigned long, const char *, ...);
 static void executable_signature_info(CFStringRef, CFStringRef *, CFTypeRef *);
+
+extern Boolean CFEqual(CFTypeRef, CFTypeRef);
+extern CFMutableDictionaryRef CFDictionaryCreateMutableCopy(CFAllocatorRef, CFIndex, CFDictionaryRef);
+
+/* From iOS 10 installd refuses an app whose signing identifier isn't its bundle identifier, or that has no
+ * application-identifier entitlement. An App Store copy has both; a copy re-signed by hand (ldid names the signature
+ * after the file) or signed without entitlements often hasn't, and neither matters once installed: the identity
+ * installd records is the bundle's. So the synthesized info names the bundle identifier, and adds that entitlement
+ * as the bundle identifier where the signature has none. */
+static void bundle_identity(CFTypeRef plist, CFStringRef *ident, CFTypeRef *ents) {
+    CFStringRef key = CFStringCreateWithCString(0, "CFBundleIdentifier", 0x08000100);
+    CFTypeRef bundle = CFDictionaryGetValue((CFDictionaryRef)plist, key);
+    CFRelease((CFTypeRef)key);
+    if (!bundle || CFGetTypeID(bundle) != CFStringGetTypeID()) return;
+    if (!*ident || !CFEqual((CFTypeRef)*ident, bundle)) {
+        if (*ident) CFRelease((CFTypeRef)*ident);
+        *ident = (CFStringRef)CFRetain(bundle);
+    }
+    CFStringRef app = CFStringCreateWithCString(0, "application-identifier", 0x08000100);
+    if (!*ents || !CFDictionaryGetValue((CFDictionaryRef)*ents, app)) {
+        CFMutableDictionaryRef d = *ents
+            ? CFDictionaryCreateMutableCopy(kCFAllocatorDefault, 0, (CFDictionaryRef)*ents)
+            : CFDictionaryCreateMutable(kCFAllocatorDefault, 0, &kCFTypeDictionaryKeyCallBacks,
+                                        &kCFTypeDictionaryValueCallBacks);
+        if (d) {
+            CFDictionarySetValue(d, app, bundle);
+            if (*ents) CFRelease(*ents);
+            *ents = d;
+        }
+    }
+    CFRelease((CFTypeRef)app);
+}
 
 /* Modern installation services pass a bundle directory. Resolve only its
  * declared executable; the embedded signature remains the metadata source. */
@@ -182,6 +219,7 @@ static int bundle_signature_info(const char *bundle, CFStringRef *ident, CFTypeR
         executable_signature_info(path, ident, ents);
         CFRelease((CFTypeRef)path);
     }
+    bundle_identity(plist, ident, ents);
     CFRelease(plist);
     return 1;
 }
@@ -201,12 +239,13 @@ static void executable_signature_info(CFStringRef path, CFStringRef *ident, CFTy
     }
     unsigned sigoff = 0, siglen = 0;
     if (n >= 28 && be32(h) == 0xcefaedfe) {   // little-endian 32-bit Mach-O
-        unsigned ncmds = *(unsigned *)(h + 16), off = 28;
+        unsigned ncmds = le32(h + 16), off = 28;
         for (unsigned i = 0; i < ncmds && off + 16 <= (unsigned)n; i++) {
-            unsigned *lc = (unsigned *)(h + off);
-            if (lc[0] == 0x1d) { sigoff = lc[2]; siglen = lc[3]; break; }
-            if (lc[1] < 8 || lc[1] > (unsigned)n - off) break;   /* no wrap past the header read */
-            off += lc[1];
+            const unsigned char *lc = h + off;
+            unsigned size = le32(lc + 4);
+            if (le32(lc) == 0x1d) { sigoff = le32(lc + 8); siglen = le32(lc + 12); break; }
+            if (size < 8 || size > (unsigned)n - off) break;   /* no wrap past the header read */
+            off += size;
         }
     }
     unsigned char *b = siglen >= 12 && siglen < (1u << 24) ? malloc(siglen) : 0;
@@ -319,18 +358,38 @@ static CFTypeRef as_SecCertificateCopyOrganization(SecCertificateRef c) {
     return real ? real(c) : 0;
 }
 
+// iOS 10's release kernel ignores cs_enforcement_disable=1, leaving CS_ENFORCEMENT (0x1000) set. installd asks
+// csops(0, CS_OPS_STATUS, ...) in -[MIGlobalConfiguration codeSigningEnforcementIsDisabled] only to decide whether to
+// validate a WatchKit 1.0/2.0 stub executable, which refuses re-signed or decrypted stubs (-256). Clearing the bit in
+// installd's answer matches what the boot-arg does on 8.x and 9.x. Rebound on iOS 10 only, like the organization hook:
+// older kernels honour the boot-arg already.
+static int as_csops(int pid, unsigned int ops, void *useraddr, unsigned long usersize) {
+    int (*real)(int, unsigned int, void *, unsigned long) =
+        as_original("/usr/lib/libSystem.B.dylib", "csops", (const void *)as_csops);
+    int result = real ? real(pid, ops, useraddr, usersize) : -1;
+    if (result == 0 && in_installd() && pid == 0 && ops == 0 /* CS_OPS_STATUS */ && useraddr &&
+        usersize >= sizeof(unsigned)) {
+        unsigned flags;
+        memcpy(&flags, useraddr, sizeof flags);
+        flags &= ~0x1000u; /* CS_ENFORCEMENT */
+        memcpy(useraddr, &flags, sizeof flags);
+    }
+    return result;
+}
+
 // iOS 10: the weak LC_LOAD_DYLIB FirmwareKit gives installd and amfid; their own imports are pointed here.
 #ifndef APPSYNC_TEST
 __attribute__((constructor)) static void as_ios10_bind(void) {
     if (!as_ios10() || !(in_installd() || in_amfid())) return;
     int mis = as_rebind("_MISValidateSignatureAndCopyInfo", (const void *)as_MISValidateSignatureAndCopyInfo);
-    int sec = 0;
+    int sec = 0, cs = 0;
     if (in_installd()) {
         sec += as_rebind("_SecCertificateCreateWithData", (const void *)as_SecCertificateCreateWithData);
         sec += as_rebind("_SecCertificateCopySubjectSummary", (const void *)as_SecCertificateCopySubjectSummary);
         sec += as_rebind("_SecCertificateCopyOrganization", (const void *)as_SecCertificateCopyOrganization);
+        cs = as_rebind("_csops", (const void *)as_csops);
     }
-    AS_LOG("loaded in %s; MIS imports rebound %d, Security %d", getprogname(), mis, sec);
+    AS_LOG("loaded in %s; MIS imports rebound %d, Security %d, csops %d", getprogname(), mis, sec, cs);
 }
 #endif
 

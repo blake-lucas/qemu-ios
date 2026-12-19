@@ -940,6 +940,13 @@ static bool expect_xlsr(char **f, int nf)
     return n == 13;
 }
 
+/* A transport's own session state (the iPhone 5's PDS tracking), as its session hook reports it. */
+static bool hook_session;
+static bool hook_session_fn(void *opaque)
+{
+    return *(bool *)opaque;
+}
+
 static void test_gps(void)
 {
     char *f[16];
@@ -955,8 +962,10 @@ static void test_gps(void)
     expect_frame(7, "\r\nOK\r\n");
     tick_to(tnow + 3000);
     expect_none();
+    CHECK(!ios_bb_gps_session(&bb.gps));       /* nothing asks a modem without a receiver */
 
     bb.gps.present = true;
+    CHECK(!ios_bb_gps_session(&bb.gps));
     CHECK(!ios_bb_gps_set(&bb.gps, "91,0"));
     CHECK(!ios_bb_gps_set(&bb.gps, "0,181"));
     CHECK(!ios_bb_gps_set(&bb.gps, "37.33"));
@@ -964,12 +973,13 @@ static void test_gps(void)
     CHECK(!ios_bb_gps_set(&bb.gps, "37.33,x"));
     CHECK(!bb.gps.fix);
 
-    /* No fix yet: the session runs but has nothing to report. */
+    /* No fix yet: the session runs but has nothing to report. The guest is asking all the same. */
     c_mux_str(7, "at+xlsr=2,,,,1\r");
     pump();
     expect_frame(7, "\r\nOK\r\n");
     tick_to(tnow + 2500);
     expect_none();
+    CHECK(ios_bb_gps_session(&bb.gps));
 
     /* Apple Park, walking east at 1.4 m/s: one report a second on the session's DLCI. */
     CHECK(ios_bb_gps_set(&bb.gps, "37.3349,-122.009,30,1.4,90,5"));
@@ -1024,6 +1034,7 @@ static void test_gps(void)
     expect_frame(7, "\r\nOK\r\n");
     tick_to(tnow + 3000);
     expect_none();
+    CHECK(!ios_bb_gps_session(&bb.gps));
     c_mux_str(7, "at+xlsr=2,,,,5\r");
     pump();
     expect_frame(7, "\r\nOK\r\n");
@@ -1036,10 +1047,24 @@ static void test_gps(void)
     CHECK(ios_bb_gps_set(&bb.gps, ""));
     tick_to(tnow + 6000);
     expect_none();                               /* the fix is gone */
+    CHECK(ios_bb_gps_session(&bb.gps));        /* asking, though there is nothing to report */
     c_mux_str(7, "at+xlsrstop\r");
     pump();
     expect_frame(7, "\r\nOK\r\n");
+    CHECK(!ios_bb_gps_session(&bb.gps));
+
+    /* A transport's own sessions (the iPhone 5's PDS) count through its hook, read on every call. */
+    bb.gps.session_hook = hook_session_fn;
+    bb.gps.session_opaque = &hook_session;
+    hook_session = true;
+    CHECK(ios_bb_gps_session(&bb.gps));
+    hook_session = false;
+    CHECK(!ios_bb_gps_session(&bb.gps));
+    hook_session = true;
     bb.gps.present = false;
+    CHECK(!ios_bb_gps_session(&bb.gps));       /* no receiver, no session */
+    bb.gps.session_hook = NULL;
+    bb.gps.session_opaque = NULL;
 }
 
 /*

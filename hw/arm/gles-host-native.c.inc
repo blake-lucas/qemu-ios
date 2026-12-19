@@ -164,7 +164,7 @@ static void gles_native_collect_textures(bool current)
         glDeleteTextures(1,&texture->native_name);
         *slot=texture->next;
         memset(gles_egl_current->textures->recent,0,sizeof(gles_egl_current->textures->recent));
-        free(texture);
+        gles_egl_texture_free(texture);
     }
 }
 static void gles_native_texture_cleanup(CGLContextObj context, bool current)
@@ -323,7 +323,113 @@ static void gles_native_get_tex_enviv(GLenum target, GLenum pname, GLint *value)
     if (!gles_native_lod_bias_get(target,pname,&bias)) glGetTexEnviv(target,pname,value);
     else if (pname==GL_TEXTURE_LOD_BIAS_EXT) *value=(GLint)lrintf(bias);
 }
+static void gles_native_level_set(GLenum native_target, GLint level, GLenum internal, GLsizei w, GLsizei h,
+                                  GLenum format, GLenum type, const void *pixels);
 #include "gles-host-rectangle.c.inc"
+/* Whether a level can be read back through a framebuffer as RGBA bytes (save states); else the layer keeps its bytes. */
+static bool gles_native_level_readable(GLenum format, GLenum type)
+{
+    return (format==GL_RGBA || format==GL_RGB || format==GL_BGRA_EXT) &&
+           (type==GL_UNSIGNED_BYTE || type==GL_UNSIGNED_SHORT_5_6_5 || type==GL_UNSIGNED_SHORT_4_4_4_4 ||
+            type==GL_UNSIGNED_SHORT_5_5_5_1);
+}
+static size_t gles_texel_bytes(uint32_t fmt, uint32_t type);
+static size_t gles_native_level_bpp(GLenum format, GLenum type)
+{
+    if (type==0x140B) type=0x8D61;  /* the desktop's HALF_FLOAT is the ES one */
+    return gles_texel_bytes(format,type);
+}
+/* A depth (or depth and stencil) level: like a renderbuffer's, its contents aren't kept, only its storage. */
+static bool gles_native_level_depth(GLenum format)
+{
+    return format==GL_DEPTH_COMPONENT || format==0x84F9 /* DEPTH_STENCIL_OES */;
+}
+static bool gles_native_face(GLenum target)
+{
+    return target>=GL_TEXTURE_CUBE_MAP_POSITIVE_X && target<=GL_TEXTURE_CUBE_MAP_NEGATIVE_Z;
+}
+/* The level an upload to native_target (2D, or a cube map's face) specifies in the texture bound natively (as an
+ * upload leaves it), or NULL: the default texture, another target, or no memory. *owner, if given, is the texture. */
+static GLESEGLLevel *gles_native_level_slot(GLenum native_target, GLint level, GLESEGLTexture **owner)
+{
+    bool face=gles_native_face(native_target);
+    if ((native_target!=GL_TEXTURE_2D && !face) || level<0 || level>=GLES_EGL_LEVELS) return NULL;
+    GLint name=0; glGetIntegerv(face ? GL_TEXTURE_BINDING_CUBE_MAP : GL_TEXTURE_BINDING_2D,&name);
+    GLESEGLTexture *texture=name ? gles_native_texture_from_native(name) : NULL;
+    if (owner) *owner=texture;
+    if (!texture) return NULL;
+    if (!face) return &texture->level[level];
+    if (!texture->faces) texture->faces=calloc(6*GLES_EGL_LEVELS,sizeof(*texture->faces));
+    return texture->faces ? &texture->faces[(native_target-GL_TEXTURE_CUBE_MAP_POSITIVE_X)*GLES_EGL_LEVELS+level]
+                          : NULL;
+}
+/* A level (re)specified: its size and format, and its bytes where a framebuffer can't read them. */
+static void gles_native_level_set(GLenum native_target, GLint level, GLenum internal, GLsizei w, GLsizei h,
+                                  GLenum format, GLenum type, const void *pixels)
+{
+    GLESEGLTexture *texture=NULL;
+    GLESEGLLevel *l=gles_native_level_slot(native_target,level,&texture);
+    if (!l) return;
+    free(l->shadow);
+    *l=(GLESEGLLevel){ w, h, internal, format, type, false, NULL };
+    if (!level && native_target==GL_TEXTURE_2D)
+        gles_native_max_level_level0(texture, native_target);
+    if (!gles_native_level_readable(format,type) && !gles_native_level_depth(format) && w>0 && h>0 &&
+        gles_native_level_bpp(format,type)) {
+        size_t n=(size_t)w*h*gles_native_level_bpp(format,type);
+        l->shadow=pixels ? malloc(n) : calloc(1,n);
+        if (l->shadow && pixels) memcpy(l->shadow,pixels,n);
+    }
+}
+static void gles_native_level_update(GLenum native_target, GLint level, GLint x, GLint y, GLsizei w, GLsizei h,
+                                     GLenum format, GLenum type, const void *pixels)
+{
+    GLESEGLLevel *l=gles_native_level_slot(native_target,level,NULL);
+    if (!l || !l->shadow || !pixels || format!=l->format || type!=l->type || x<0 || y<0 || w<=0 || h<=0 ||
+        (unsigned)x+w>l->width || (unsigned)y+h>l->height) return;
+    size_t bpp=gles_native_level_bpp(format,type);
+    for (GLsizei row=0;row<h;row++)
+        memcpy((uint8_t *)l->shadow+((size_t)(y+row)*l->width+x)*bpp,(const uint8_t *)pixels+(size_t)row*w*bpp,
+               (size_t)w*bpp);
+}
+/* glGenerateMipmap made the chain below level 0 (of each face, for a cube map). */
+static void gles_native_levels_generated(GLenum native_target)
+{
+    bool cube=native_target==GL_TEXTURE_CUBE_MAP;
+    for (unsigned face=0;face<(cube ? 6u : 1u);face++) {
+        GLenum image=cube ? GL_TEXTURE_CUBE_MAP_POSITIVE_X+face : native_target;
+        GLESEGLLevel *base=gles_native_level_slot(image,0,NULL);
+        if (!base || !base->width) continue;
+        unsigned w=base->width, h=base->height;
+        for (unsigned level=1;level<GLES_EGL_LEVELS && (w>1 || h>1);level++) {
+            GLESEGLLevel *l=gles_native_level_slot(image,level,NULL);
+            w=w>1 ? w/2 : 1; h=h>1 ? h/2 : 1;
+            free(l->shadow);
+            *l=(GLESEGLLevel){ w, h, base->internal, base->format, base->type, true, NULL };
+        }
+    }
+}
+/*
+ * The sized internal format an unsized GL_RED or GL_RG upload (EXT_texture_rg's form, which iOS's drivers take) needs
+ * on this host, or `internal` itself. ES 3 takes RED and RG data only into a sized format (R8, RG8, R32F, RG32F), so a
+ * driver without EXT_texture_rg refuses `glTexImage2D(..., GL_RED, ..., GL_RED, GL_UNSIGNED_BYTE, ...)` with
+ * GL_INVALID_OPERATION: Adreno did, for F1 Race Stars' font atlases (issue 46, upload-error:0xde1:0x502), whose text
+ * then never drew. An ES 2 host has no sized formats and keeps the unsized one.
+ */
+static GLint gles_native_rg_internal(GLint internal, GLenum format, GLenum type)
+{
+    static int sized=-1;          /* the host's ES 2 contexts' answer: every one is the same driver's */
+    if (internal != format || (format != GL_RED && format != GL_RG) || gles_egl_current->api != 2) return internal;
+    if (sized < 0) {
+        const char *version=(const char *)glGetString(GL_VERSION);
+        sized=!gles_native_extension((const char *)glGetString(GL_EXTENSIONS),"GL_EXT_texture_rg") &&
+              version && strncmp(version,"OpenGL ES 2",11) != 0;
+    }
+    if (!sized) return internal;
+    if (type == GL_UNSIGNED_BYTE) return format == GL_RED ? GL_R8 : GL_RG8;
+    if (type == GL_FLOAT) return format == GL_RED ? GL_R32F : GL_RG32F;
+    return internal;
+}
 static void gles_native_tex_image(GLenum target, GLint level, GLint internal, GLsizei w, GLsizei h,
                                   GLint border, GLenum format, GLenum type, const void *pixels)
 {
@@ -361,6 +467,7 @@ static void gles_native_tex_image(GLenum target, GLint level, GLint internal, GL
         }
         format = GL_RGBA;
     }
+    internal=gles_native_rg_internal(internal,format,type);
     GLuint old=gles_native_texture_start(target);
     GLenum native_target=gles_native_target(target);
     glPixelStorei(GL_UNPACK_ALIGNMENT,1);
@@ -373,6 +480,7 @@ static void gles_native_tex_image(GLenum target, GLint level, GLint internal, GL
         GLESEGLTexture *texture=gles_native_texture_from_native(name);
         if (texture) { texture->width=w; texture->height=h; }
     }
+    if (error==GL_NO_ERROR) gles_native_level_set(native_target,level,internal,w,h,format,type,copy);
     glPixelStorei(GL_UNPACK_ALIGNMENT,gles_egl_current->unpack_alignment);
     gles_native_texture_finish(target,old);
     free(copy);
@@ -385,6 +493,7 @@ static void gles_native_tex_sub_image(GLenum target, GLint level, GLint x, GLint
     GLuint old=gles_native_texture_start(target);
     glPixelStorei(GL_UNPACK_ALIGNMENT,1);
     glTexSubImage2D(gles_native_target(target),level,x,y,w,h,format,type,copy);
+    gles_native_level_update(gles_native_target(target),level,x,y,w,h,format,type,copy);
     glPixelStorei(GL_UNPACK_ALIGNMENT,gles_egl_current->unpack_alignment);
     gles_native_texture_finish(target,old);
     free(copy);
@@ -529,7 +638,10 @@ static void gles_native_GenerateMipmap(GLenum target)
         if (!es1) { gles_native_error(GL_INVALID_OPERATION); return; }
     }
     GLuint old=gles_native_texture_start(target);
+    gles_native_save_errors();
     if (gles_egl_current->api==2) glGenerateMipmap(target); else es1(target);
+    GLenum error=gles_native_driver_error(); gles_native_error(error);
+    if (!error) gles_native_levels_generated(gles_native_target(target));
     gles_native_texture_finish(target,old);
 }
 /*

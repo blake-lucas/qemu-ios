@@ -294,8 +294,12 @@ static void agent_dispatch(unsigned size)
     } else if (!strcmp(op, "signal")) {
         status = agent_signal(args);
     } else if (!strcmp(op, "halt")) {
-        extern int reboot2(int, const char *);
-        if (reboot2(8, 0)) status = -errno;
+        /* RB_HALT. reboot2 is looked up, not linked: iPhone OS 1's libSystem has none, and one missing
+         * import kept dyld from starting the agent at all ("Symbol not found: _reboot2"). Its reboot(2) halts
+         * the same way. */
+        extern int reboot(int);
+        int (*halt2)(int, const char *) = (int (*)(int, const char *))dlsym((void *)-2 /* RTLD_DEFAULT */, "reboot2");
+        if (halt2 ? halt2(8, 0) : reboot(8)) status = -errno;
     } else if (!strcmp(op, "chown")) {
         char *end;
         errno = 0;

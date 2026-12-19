@@ -32,6 +32,9 @@
 #include "ui/input.h"
 #include "qapi/error.h"
 #include "hw/arm/ipod_touch_buttons.h"
+#include "hw/core/qdev.h"
+#include "hw/core/qdev-properties.h"
+#include "hw/usb/usb.h"
 #if !defined(__APPLE__)
 #include "hw/arm/ipod_touch_multitouch.h"
 #endif
@@ -69,6 +72,7 @@ static void ios_sequence_cancel_current(void);
 static bool ios_manual_touch;
 static bool ios_manual_touch2;
 static bool portable_has_gyro;
+static bool portable_has_usb_keyboard;   /* QEMU_IOS_CAP_USB_KEYBOARD */
 static int portable_paused;
 static void portable_runstate_changed(void *opaque, bool running, RunState state)
 {
@@ -104,6 +108,11 @@ static void ios_sequence_reset(void *opaque)
 #include "qapi/qapi-commands-misc.h"
 #include "migration/misc.h"
 #include "migration/migration.h"      /* migrate_get_current, MigrationState.state */
+#include "migration/ram.h"
+#include "migration/snapshot.h"
+#include "migration/global_state.h"
+#include "io/channel-callback.h"
+#include "exec/tb-flush.h"
 #include "system/runstate.h"
 #include "system/reset.h"
 
@@ -1027,6 +1036,33 @@ void qemu_ios_ui_vm_stopped(void)
     ios.attached = false;
 }
 
+static uint64_t ios_state_ram_total;     /* the machine's RAM, for a save's progress estimate */
+
+/*
+ * LT_STATE_AUDIT=1: at start, every realized device of the machine whose class carries no VMState, on stderr. Such a
+ * device's registers are not in a save state (unless it registers its state another way): after a load it holds its
+ * reset values. For checking a board's save-state coverage.
+ */
+static int ios_state_audit_one(Object *obj, void *opaque)
+{
+    DeviceState *dev = (DeviceState *)object_dynamic_cast(obj, TYPE_DEVICE);
+
+    if (dev && dev->realized && !DEVICE_GET_CLASS(dev)->vmsd) {
+        g_autofree char *path = object_get_canonical_path(obj);
+        fprintf(stderr, "[state-audit] no vmsd: %s (%s)\n", object_get_typename(obj), path ? path : "?");
+    }
+    return 0;
+}
+
+static void ios_state_audit(void)
+{
+    const char *v = getenv("LT_STATE_AUDIT");
+
+    if (v && *v && strcmp(v, "0")) {
+        object_child_foreach_recursive(object_get_root(), ios_state_audit_one, NULL);
+    }
+}
+
 void qemu_ios_ui_vm_started(void)
 {
     int i;
@@ -1034,6 +1070,8 @@ void qemu_ios_ui_vm_started(void)
     if (ios.attached) {
         return;
     }
+    ios_state_ram_total = ram_bytes_total();
+    ios_state_audit();
     ios.con = qemu_console_lookup_by_index(0);
     qatomic_set(&ios_is_ipad1, object_dynamic_cast(qdev_get_machine(),
                                                    MACHINE_TYPE_NAME("ipad1")) != NULL);
@@ -1062,6 +1100,10 @@ void qemu_ios_ui_vm_started(void)
     portable_has_gyro = object_dynamic_cast(qdev_get_machine(), MACHINE_TYPE_NAME("iPod-Touch-4G")) ||
                         object_dynamic_cast(qdev_get_machine(), MACHINE_TYPE_NAME("iPhone-4")) ||
                         object_dynamic_cast(qdev_get_machine(), MACHINE_TYPE_NAME("iPhone-5"));
+    /* The A4 boards (iPod touch 4G, iPhone 4, iPad) run the host controllers beside the device side (ipad1.c) */
+    portable_has_usb_keyboard = object_dynamic_cast(qdev_get_machine(), MACHINE_TYPE_NAME("iPod-Touch-4G")) ||
+                                object_dynamic_cast(qdev_get_machine(), MACHINE_TYPE_NAME("iPhone-4")) ||
+                                object_dynamic_cast(qdev_get_machine(), MACHINE_TYPE_NAME("ipad1"));
     qatomic_set(&ios_vm_alive, 1);
 }
 
@@ -1708,6 +1750,127 @@ void qemu_ios_snapshot_resume(void)
     aio_bh_schedule_oneshot(qemu_get_aio_context(), ios_snapshot_resume_bh, NULL);
 }
 
+/* --- save states ------------------------------------------------------- */
+
+/*
+ * LightTouch's save states: the whole machine as one stream the host takes straight into its own writer (and
+ * compresses as it arrives), or feeds back from its reader, through a callback channel (io/channel-callback.h) rather
+ * than a migration URI. QEMU's file channel has no blocking mode on Windows, and a save needs neither the migration
+ * thread nor a temporary file.
+ *
+ * A save stops the guest (which syncs the NAND and the NOR: their VM change handlers), writes RAM and every device
+ * and leaves the guest stopped, so the host copies the device's storage while it agrees with the RAM, then resumes
+ * it (qemu_ios_state_resume). A load goes into a machine that has not run yet (started with -S over the saved storage):
+ * it resets the machine as loadvm does, loads, flushes every translation, and leaves it stopped for the resume.
+ * Both run on the main loop, under the BQL, while the calling host thread waits.
+ */
+typedef struct {
+    bool save;
+    QemuIosStateWrite write;
+    QemuIosStateRead read;
+    void *opaque;
+    int result;
+    char err[256];
+    QemuEvent done;
+} IosStateJob;
+
+static bool ios_state_stopped_running;  /* the guest ran when the last save or load stopped it */
+
+static int ios_state_write(void *opaque, const void *buf, size_t len)
+{
+    IosStateJob *job = opaque;
+    return job->write(job->opaque, buf, len);
+}
+
+static ssize_t ios_state_read(void *opaque, void *buf, size_t len)
+{
+    IosStateJob *job = opaque;
+    return job->read(job->opaque, buf, len);
+}
+
+static void ios_state_bh(void *opaque)
+{
+    IosStateJob *job = opaque;
+    Error *err = NULL;
+    QIOChannelCallback *ioc;
+
+    ios_sequence_cancel_current();
+    if (qemu_ios_ui_storage_failed()) {
+        snprintf(job->err, sizeof(job->err), "the device's storage could not be written");
+        job->result = -EIO;
+        qemu_event_set(&job->done);
+        return;
+    }
+    ios_state_stopped_running = runstate_is_running();
+    if (job->save) {
+        global_state_store();
+        vm_stop(RUN_STATE_SAVE_VM);
+        ioc = qio_channel_callback_new_writer(ios_state_write, job);
+        job->result = savevm_to_channel(QIO_CHANNEL(ioc), &err);
+    } else {
+        vm_stop(RUN_STATE_RESTORE_VM);
+        ioc = qio_channel_callback_new_reader(ios_state_read, job);
+        job->result = loadvm_from_channel(QIO_CHANNEL(ioc), &err);
+        /* RAM changed behind every translation (and the indirect-branch caches that assume code never moves). */
+        tb_flush__exclusive_or_serial();
+    }
+    object_unref(OBJECT(ioc));
+    if (job->result < 0) {
+        snprintf(job->err, sizeof(job->err), "%s", err ? error_get_pretty(err) : strerror(-job->result));
+        error_free(err);
+    }
+    fprintf(stderr, "[state] %s: %s\n", job->save ? "save" : "load", job->result < 0 ? job->err : "done");
+    qemu_event_set(&job->done);
+}
+
+static int ios_state_run(IosStateJob *job, char *err, unsigned long errlen)
+{
+    if (!qemu_ios_ui_ready()) {
+        snprintf(job->err, sizeof(job->err), "the device is not running");
+        job->result = -EAGAIN;
+    } else {
+        qemu_event_init(&job->done, false);
+        aio_bh_schedule_oneshot(qemu_get_aio_context(), ios_state_bh, job);
+        qemu_event_wait(&job->done);
+        qemu_event_destroy(&job->done);
+    }
+    if (err && errlen) {
+        g_strlcpy(err, job->result < 0 ? job->err : "", errlen);
+    }
+    return job->result;
+}
+
+int qemu_ios_state_save(QemuIosStateWrite write, void *opaque, char *err, unsigned long errlen)
+{
+    IosStateJob job = { .save = true, .write = write, .opaque = opaque };
+    return ios_state_run(&job, err, errlen);
+}
+
+int qemu_ios_state_load(QemuIosStateRead read, void *opaque, char *err, unsigned long errlen)
+{
+    IosStateJob job = { .save = false, .read = read, .opaque = opaque };
+    return ios_state_run(&job, err, errlen);
+}
+
+uint64_t qemu_ios_state_ram_bytes(void)
+{
+    return ios_state_ram_total;
+}
+
+static void ios_state_resume_bh(void *opaque)
+{
+    if (ios_state_stopped_running || opaque) {
+        ios_restart_after_save();
+    }
+}
+
+void qemu_ios_state_resume(bool always)
+{
+    if (qemu_ios_ui_ready()) {
+        aio_bh_schedule_oneshot(qemu_get_aio_context(), ios_state_resume_bh, always ? (void *)1 : NULL);
+    }
+}
+
 /* --- foreground/background ---------------------------------------------- */
 
 /*
@@ -1759,9 +1922,12 @@ int qemu_ios_portable_board(const char *machine, QemuIosPortableBoard *out)
     out->capabilities = QEMU_IOS_CAP_ACCEL | QEMU_IOS_CAP_MULTITOUCH | QEMU_IOS_CAP_FRAME_COPY;
     if (!strcmp(d->board, "n81ap") || !strcmp(d->board, "n90ap") || !strcmp(d->board, "n42ap"))
         out->capabilities |= QEMU_IOS_CAP_GYRO;
-    /* boards that model the headphone jack's detect (n81 and n42 codecs, n90/k48 Mikey): machine option headphones=on */
+    if (d->has_usb_host)
+        out->capabilities |= QEMU_IOS_CAP_USB_KEYBOARD;
+    /* boards that model the headphone jack's detect (n81 and n42 codecs, n90/k48 Mikey), and the n45, whose
+     * codec drives only the jack: machine option headphones=on */
     if (!strcmp(d->board, "n81ap") || !strcmp(d->board, "n90ap") || !strcmp(d->board, "k48ap") ||
-        !strcmp(d->board, "n42ap"))
+        !strcmp(d->board, "n42ap") || !strcmp(d->board, "n45ap"))
         out->capabilities |= QEMU_IOS_CAP_HEADPHONES;
     return QEMU_IOS_OK;
 }
@@ -2096,4 +2262,186 @@ bool qemu_ios_ui_modem_write(const char *property, const char *value)
     }
     modem = object_resolve_path_component(qdev_get_machine(), "baseband-modem");
     return portable_prop_write(modem, property, g_strdup(value));
+/* --- USB hardware keyboard ------------------------------------------------------------
+ * The host keyboard as a QEMU usb-kbd on usb-bus.0 (the A4 boards, QEMU_IOS_CAP_USB_KEYBOARD): iOS's own hardware
+ * keyboard path, so every app and text field takes it, with Return, Backspace, the arrows and Shift as on a real
+ * one, and the on-screen keyboard hidden while it is plugged in (so the host plugs it in only while it types).
+ * Keys come in as USB HID usages (page 7), whatever the host layout: iOS reads them as a US keyboard.
+ *
+ * usb-kbd keeps 16 pending key events and drops the rest, and the guest reads one report a poll (10 ms), so a burst
+ * (a pasted line, a fast typist, a held Backspace) waits in a ring here and one event goes in every 12 ms of guest time. */
+#define PORTABLE_KEY_RING 1024
+#define PORTABLE_KEY_GAP_MS 12
+
+static GMutex portable_key_lock;
+static GCond portable_key_cond;
+static unsigned portable_key_ops_done;                /* plug-ins and plug-outs the machine has finished */
+static uint16_t portable_key_ring[PORTABLE_KEY_RING]; /* bit 8: down; low byte: the usage */
+static unsigned portable_key_head, portable_key_count;
+static QEMUTimer *portable_key_timer;
+static bool portable_key_attached;
+static bool portable_key_down[256];                   /* what the guest has seen pressed, to release on detach */
+
+static int portable_usage_to_qcode(unsigned usage)
+{
+    static const int8_t letters[26] = {
+        Q_KEY_CODE_A, Q_KEY_CODE_B, Q_KEY_CODE_C, Q_KEY_CODE_D, Q_KEY_CODE_E, Q_KEY_CODE_F, Q_KEY_CODE_G,
+        Q_KEY_CODE_H, Q_KEY_CODE_I, Q_KEY_CODE_J, Q_KEY_CODE_K, Q_KEY_CODE_L, Q_KEY_CODE_M, Q_KEY_CODE_N,
+        Q_KEY_CODE_O, Q_KEY_CODE_P, Q_KEY_CODE_Q, Q_KEY_CODE_R, Q_KEY_CODE_S, Q_KEY_CODE_T, Q_KEY_CODE_U,
+        Q_KEY_CODE_V, Q_KEY_CODE_W, Q_KEY_CODE_X, Q_KEY_CODE_Y, Q_KEY_CODE_Z,
+    };
+    static const int8_t digits[10] = {   /* usages 0x1e..0x27: 1..9, 0 */
+        Q_KEY_CODE_1, Q_KEY_CODE_2, Q_KEY_CODE_3, Q_KEY_CODE_4, Q_KEY_CODE_5,
+        Q_KEY_CODE_6, Q_KEY_CODE_7, Q_KEY_CODE_8, Q_KEY_CODE_9, Q_KEY_CODE_0,
+    };
+    static const int8_t punctuation[] = { /* 0x28..0x38 */
+        Q_KEY_CODE_RET, Q_KEY_CODE_ESC, Q_KEY_CODE_BACKSPACE, Q_KEY_CODE_TAB, Q_KEY_CODE_SPC, Q_KEY_CODE_MINUS,
+        Q_KEY_CODE_EQUAL, Q_KEY_CODE_BRACKET_LEFT, Q_KEY_CODE_BRACKET_RIGHT, Q_KEY_CODE_BACKSLASH,
+        Q_KEY_CODE_BACKSLASH, Q_KEY_CODE_SEMICOLON, Q_KEY_CODE_APOSTROPHE, Q_KEY_CODE_GRAVE_ACCENT,
+        Q_KEY_CODE_COMMA, Q_KEY_CODE_DOT, Q_KEY_CODE_SLASH,
+    };
+    static const int8_t navigation[] = { /* 0x46..0x52 */
+        Q_KEY_CODE_SYSRQ, Q_KEY_CODE_SCROLL_LOCK, Q_KEY_CODE_PAUSE, Q_KEY_CODE_INSERT, Q_KEY_CODE_HOME,
+        Q_KEY_CODE_PGUP, Q_KEY_CODE_DELETE, Q_KEY_CODE_END, Q_KEY_CODE_PGDN, Q_KEY_CODE_RIGHT, Q_KEY_CODE_LEFT,
+        Q_KEY_CODE_DOWN, Q_KEY_CODE_UP,
+    };
+    static const int8_t keypad[] = {      /* 0x53..0x63 */
+        Q_KEY_CODE_NUM_LOCK, Q_KEY_CODE_KP_DIVIDE, Q_KEY_CODE_KP_MULTIPLY, Q_KEY_CODE_KP_SUBTRACT,
+        Q_KEY_CODE_KP_ADD, Q_KEY_CODE_KP_ENTER, Q_KEY_CODE_KP_1, Q_KEY_CODE_KP_2, Q_KEY_CODE_KP_3,
+        Q_KEY_CODE_KP_4, Q_KEY_CODE_KP_5, Q_KEY_CODE_KP_6, Q_KEY_CODE_KP_7, Q_KEY_CODE_KP_8, Q_KEY_CODE_KP_9,
+        Q_KEY_CODE_KP_0, Q_KEY_CODE_KP_DECIMAL,
+    };
+    static const int8_t modifiers[] = {   /* 0xe0..0xe7 */
+        Q_KEY_CODE_CTRL, Q_KEY_CODE_SHIFT, Q_KEY_CODE_ALT, Q_KEY_CODE_META_L,
+        Q_KEY_CODE_CTRL_R, Q_KEY_CODE_SHIFT_R, Q_KEY_CODE_ALT_R, Q_KEY_CODE_META_R,
+    };
+    if (usage >= 0x04 && usage <= 0x1d) return letters[usage - 0x04];
+    if (usage >= 0x1e && usage <= 0x27) return digits[usage - 0x1e];
+    if (usage >= 0x28 && usage <= 0x38) return punctuation[usage - 0x28];
+    if (usage == 0x39) return Q_KEY_CODE_CAPS_LOCK;
+    if (usage >= 0x3a && usage <= 0x45) return Q_KEY_CODE_F1 + (usage - 0x3a);
+    if (usage >= 0x46 && usage <= 0x52) return navigation[usage - 0x46];
+    if (usage >= 0x53 && usage <= 0x63) return keypad[usage - 0x53];
+    if (usage == 0x64) return Q_KEY_CODE_LESS;
+    if (usage == 0x65) return Q_KEY_CODE_MENU;
+    if (usage >= 0xe0 && usage <= 0xe7) return modifiers[usage - 0xe0];
+    return -1;
+}
+
+static void portable_key_send(unsigned usage, bool down)
+{
+    int qcode = portable_usage_to_qcode(usage);
+    if (qcode < 0 || !ios.con) return;
+    portable_key_down[usage] = down;
+    qemu_input_event_send_key_qcode(ios.con, qcode, down);
+}
+
+static void portable_key_pump(void *unused)
+{
+    uint16_t event = 0;
+    bool more;
+    /* usb-kbd holds 16 events and drops the rest, and the guest reads none until it has configured the device
+     * (a second or two after the plug-in): hold everything back until then. */
+    Object *kbd = object_resolve_path_type("", "usb-kbd", NULL);
+    if (!kbd || USB_DEVICE(kbd)->configuration == 0) {
+        if (qatomic_read(&portable_key_attached) && portable_key_count)
+            timer_mod(portable_key_timer, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + 100);
+        return;
+    }
+    g_mutex_lock(&portable_key_lock);
+    if (portable_key_count) {
+        event = portable_key_ring[portable_key_head];
+        portable_key_head = (portable_key_head + 1) % PORTABLE_KEY_RING;
+        portable_key_count--;
+    }
+    more = portable_key_count > 0;
+    g_mutex_unlock(&portable_key_lock);
+    if (event && qatomic_read(&portable_key_attached)) {
+        portable_key_send(event & 0xff, event & 0x100);
+    }
+    if (more) timer_mod(portable_key_timer, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + PORTABLE_KEY_GAP_MS);
+}
+
+static void portable_key_kick_bh(void *unused)
+{
+    if (!portable_key_timer) portable_key_timer = timer_new_ms(QEMU_CLOCK_VIRTUAL, portable_key_pump, NULL);
+    if (!timer_pending(portable_key_timer)) portable_key_pump(NULL);
+}
+
+static void portable_keyboard_bh(void *opaque)
+{
+    bool attach = (uintptr_t)opaque;
+    Object *kbd = object_resolve_path_type("", "usb-kbd", NULL);
+    Error *err = NULL;
+    if (!attach) {
+        /* nothing stays held in a guest that no longer has the keyboard, nor queued for the next one */
+        g_mutex_lock(&portable_key_lock);
+        portable_key_head = portable_key_count = 0;
+        g_mutex_unlock(&portable_key_lock);
+        for (unsigned u = 0; u < 256; u++) {
+            if (portable_key_down[u]) portable_key_send(u, false);
+        }
+        qatomic_set(&portable_key_attached, false);
+        if (kbd) qdev_unplug(DEVICE(kbd), &err);
+    } else if (!kbd) {
+        BusState *bus = BUS(object_resolve_path_type("usb-bus.0", TYPE_USB_BUS, NULL));
+        DeviceState *dev = bus ? qdev_new("usb-kbd") : NULL;
+        if (dev) {
+            /* 4.x's dock port grants a 50 mA budget, so the default 100 mA is refused */
+            qdev_prop_set_uint32(dev, "max-power", 20);
+            /* The root hub's first port, every time: the free list hands out the one just freed last, and the guest
+             * (its DT names one port, "usb-ehci-port1") never looks at the next */
+            qdev_prop_set_string(dev, "port", "1");
+            if (qdev_realize_and_unref(dev, bus, &err)) qatomic_set(&portable_key_attached, true);
+        }
+    } else {
+        qatomic_set(&portable_key_attached, true);
+    }
+    if (err) {
+        fprintf(stderr, "[keyboard] %s\n", error_get_pretty(err));
+        error_free(err);
+    }
+    g_mutex_lock(&portable_key_lock);
+    portable_key_ops_done++;
+    g_cond_broadcast(&portable_key_cond);
+    g_mutex_unlock(&portable_key_lock);
+}
+
+static unsigned portable_key_ops_asked;
+
+int qemu_ios_portable_hardware_keyboard(bool attached)
+{
+    if (!qemu_ios_ui_ready()) return QEMU_IOS_NOT_READY;
+    if (!portable_has_usb_keyboard) return QEMU_IOS_UNSUPPORTED;
+    g_mutex_lock(&portable_key_lock);
+    unsigned ticket = ++portable_key_ops_asked;
+    g_mutex_unlock(&portable_key_lock);
+    aio_bh_schedule_oneshot(qemu_get_aio_context(), portable_keyboard_bh, (void *)(uintptr_t)attached);
+    /* From a host thread the call returns once the machine has done it (3 s at most): a save state taken with the
+     * keyboard plugged in can't be loaded into a machine that boots without it, so the host takes it out and waits. */
+    if (!bql_locked()) {
+        gint64 until = g_get_monotonic_time() + 3 * G_TIME_SPAN_SECOND;
+        g_mutex_lock(&portable_key_lock);
+        while ((int)(portable_key_ops_done - ticket) < 0 && g_cond_wait_until(&portable_key_cond, &portable_key_lock, until)) {
+        }
+        g_mutex_unlock(&portable_key_lock);
+    }
+    return QEMU_IOS_QUEUED;
+}
+
+int qemu_ios_portable_key(uint32_t usage, bool down)
+{
+    if (!qemu_ios_ui_ready()) return QEMU_IOS_NOT_READY;
+    if (!portable_has_usb_keyboard) return QEMU_IOS_UNSUPPORTED;
+    if (portable_usage_to_qcode(usage) < 0) return QEMU_IOS_INVALID;
+    if (!qatomic_read(&portable_key_attached)) return QEMU_IOS_NOT_READY;
+    g_mutex_lock(&portable_key_lock);
+    if (portable_key_count == PORTABLE_KEY_RING) {
+        g_mutex_unlock(&portable_key_lock);
+        return QEMU_IOS_BUSY;
+    }
+    portable_key_ring[(portable_key_head + portable_key_count++) % PORTABLE_KEY_RING] = usage | (down ? 0x100 : 0);
+    g_mutex_unlock(&portable_key_lock);
+    aio_bh_schedule_oneshot(qemu_get_aio_context(), portable_key_kick_bh, NULL);
+    return QEMU_IOS_QUEUED;
 }

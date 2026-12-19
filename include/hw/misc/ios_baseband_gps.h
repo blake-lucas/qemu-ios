@@ -23,6 +23,10 @@ typedef struct IosBbGps {
     double speed;              /* m/s */
     double course;             /* degrees from true north, < 0 unknown */
     double accuracy;           /* meters, horizontal */
+    /* A transport that runs its own sessions (the iPhone 5's QMI PDS): whether one wants fixes now, read
+     * from its state each time (ios_bb_gps_session). Set at realize; NULL for the +XLSR receiver alone. */
+    bool (*session_hook)(void *opaque);
+    void *session_opaque;
 
     /* The running +XLSR session. */
     int ch;                    /* DLCI that started it, -1 = none */
@@ -34,6 +38,10 @@ typedef struct IosBbGps {
 bool ios_bb_gps_set(IosBbGps *g, const char *spec);
 /* The fix as ios_bb_gps_set takes it ("" without one). */
 void ios_bb_gps_get(const IosBbGps *g, char *out, size_t size);
+/* Whether the guest wants fixes now: a +XLSR session is running, or the transport's hook says one of its
+ * own is. False without the receiver. Derived from the state on every call, so it holds after a reset or a
+ * state load as well. The host asks only while this is true for a position (a phone's own GPS). */
+bool ios_bb_gps_session(const IosBbGps *g);
 /* A baseband power cycle: the session ends, the controls stay. */
 void ios_bb_gps_reset(IosBbGps *g);
 /* cmd: an AT command after "+", lower case. True if it was the receiver's (the caller answers OK). */

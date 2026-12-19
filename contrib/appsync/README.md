@@ -32,8 +32,9 @@ kernel honors no AMFI boot argument (only its trust table, or amfid's answer, le
 - installd: before validating, the app bundle's 32-bit ARM Mach-O pages are re-hashed into their existing code
   directories (a decrypted store copy changed its first page). Nothing else in the signature changes; a file without
   a code signature is left alone (and won't launch).
-- amfid: where libmis refuses a file, the hook answers with the file's code directory hash (SHA-256 over SHA-1, as
-  the kernel picks), which amfid hands to the kernel.
+- amfid: where libmis refuses a file, the hook answers with the hash of the file's primary code directory (slot 0,
+  by its own hash type, as 14G61's kernel checks it; a SHA-256 alternate's hash gets "Possible race detected"), which
+  amfid hands to the kernel.
 
 Older iOS keep the insertion and interposition path above, unchanged.
 
@@ -45,6 +46,7 @@ Older iOS keep the insertion and interposition path above, unchanged.
 | MISValidateSignatureAndCopyInfo | Calls the original and preserves its complete non-null result dictionary; when no dictionary is returned, supplies the legacy ValidatedByProfile and SignerCertificate fields |
 | SecCertificateCreateWithData | Calls the original; only if it rejects our exact embedded DER in an installation service, retains that CFData as a certificate stand-in |
 | SecCertificateCopySubjectSummary | Synthesizes a summary only for that stand-in; otherwise calls the original |
+| csops (iOS 10 installd only, rebound like the iOS 10 hooks) | For `pid == 0` and `CS_OPS_STATUS` (0), clears `CS_ENFORCEMENT` (`0x1000`) in the answer so 10.x's installd skips WatchKit 1.0/2.0 stub validation, as `cs_enforcement_disable=1` makes 8.x and 9.x do; otherwise the original |
 
 The CoreFoundation dictionary callback exports are **structs**. Their addresses
 must be passed to dictionary creation so the keys and signer data are retained.
@@ -83,9 +85,13 @@ LightTouchMac's docs/appsync-cleanup.md for this change's acceptance results.
 ## Limits
 
 The IPA executable must be decrypted (cryptid 0), match the device architecture,
-and use frameworks that its firmware actually provides. FairPlay decryption is
-outside this component. Kernel code-signing policy belongs to the emulator's
-boot recipe; the dylib does not modify the kernel or re-sign system binaries.
+and use frameworks that its firmware actually provides. From iOS 10 installd also
+wants its signing identifier to be the bundle identifier and an
+application-identifier entitlement, which an App Store copy has; for a bundle
+whose info it synthesizes, AppSync supplies both from CFBundleIdentifier. FairPlay
+decryption is outside this component. Kernel code-signing policy belongs to the emulator's
+boot recipe; the dylib does not modify the kernel or re-sign system binaries (the
+iPhone 5's preparation does both for 10.x's installd and amfid).
 
 Modern installation services can supply a bundle directory to the metadata
 reader. It resolves `CFBundleExecutable` from a bounded XML or binary Info.plist

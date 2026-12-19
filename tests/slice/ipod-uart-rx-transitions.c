@@ -12,7 +12,7 @@
 typedef uint64_t hwaddr;
 #define MIN(a,b) ((a)<(b)?(a):(b))
 typedef struct {unsigned size,sp,rp;} FIFO;
-typedef struct {uint32_t reg[32]; FIFO rx,tx; unsigned channel; bool s5l8720_irq,a6_serial,rx_since_timeout; int dmairq,rxdmareq,irq,chr; int *fifo_timeout_timer, *tx_done_timer; uint32_t wordtime, tx_char_ns;} Exynos4210UartState;
+typedef struct {uint32_t reg[32]; FIFO rx,tx; unsigned channel; bool s5l8720_irq,a6_serial,rx_latch,rx_since_timeout; int dmairq,rxdmareq,irq,chr; int *fifo_timeout_timer, *tx_done_timer; uint32_t wordtime, tx_char_ns;} Exynos4210UartState;
 static unsigned levels[4],pulses;
 #define CHR_IOCTL_SERIAL_SET_BREAK 1
 static unsigned break_count;
@@ -164,5 +164,16 @@ int main(void){
  assert(!levels[3]);
  s.rx.rp=1;exynos4210_uart_receive(&s,reply,1);
  assert(levels[3]);
+ /* The S5L8900's ports ("rx-latch") latch receive the same way, without the A6's other changes: an acknowledgment
+  * with the FIFO still at its trigger level drops the line (the original iPhone's Bluetooth storm). The ports that
+  * set neither keep the level, re-raised on acknowledgment. */
+ for (int latch = 1; latch >= 0; latch--) {
+  s.a6_serial=false;s.rx_latch=latch;
+  s.rx.sp=s.rx.rp=0;s.reg[I_(UINTSP)]=0;s.reg[I_(UTRSTAT)]=6;s.reg[I_(UCON)]=0x15c87;s.reg[I_(UFCON)]=0x61;
+  levels[3]=0;exynos4210_uart_receive(&s,full,sizeof(full));
+  assert(levels[3] && (s.reg[I_(UTRSTAT)] & UTRSTAT_S5L_Rx_INT));
+  exynos4210_uart_write(&s,UTRSTAT,UTRSTAT_S5L_Rx_INT,4);
+  assert(fifo_elements_number(&s.rx)==15 && levels[3]==!latch);
+ }
  puts("PASS: S5L receive/timeout/transmit/error mapping, enables, acknowledgments, and DMA transitions");
 }

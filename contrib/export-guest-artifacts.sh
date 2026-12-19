@@ -12,7 +12,8 @@
 #                       the legacy-linked armv7 helpers and AppSync for 3.0 (<name>-legacy),
 #                       the armv6 it_keybag, the iPhone 5's it_initialize, it_mobilegestalt,
 #                       launchd-cache-template (contrib/it-restore, contrib/launchd-cache) and httpget-armv7
-#                       (contrib/it-proxy, which its preparation bakes into the image), and armv6.itpack /
+#                       (contrib/it-proxy, which its preparation bakes into the image), itmedia and itphoto
+#                       (contrib/it-media, the apps' media import), and armv6.itpack /
 #                       armv7.itpack (contrib/guest-package, VERSION's serial)
 #   macos-app/entitlements.plist   the app helper's entitlements
 #   include/ios-app/, include/macos-app/   the headers the helper compiles against
@@ -121,6 +122,11 @@ for p in it-gles/sblaunch it-instprogress/sbdlicon it-agent/it_agent it-agent/it
          it-agent/com.qemu.it-agent.plist it-proxy/ittrust it-proxy/itproxy; do
     stage ipad-guest-tools "$C/$p"
 done
+# The media helpers the apps' Import puts through the guest agent at the first import of a session, as
+# LightTouchMac does (armv6, signed: they run on every 3.1 to 7.1.2 board, not only those whose package has them).
+for p in it-media/itmedia it-media/itphoto; do
+    stage ipad-guest-tools "$C/$p"
+done
 # 1.x: its own GL front end that replaces OpenGLES.framework/OpenGLES (gles1x.c, without EAGL), and
 # the export set the preparer checks the stock binary against before the package's hook may replace it.
 stage ipad-guest-tools "$C/it-gles/OpenGLES-1x"
@@ -130,8 +136,10 @@ for t in it-restore/it_initialize it-restore/it_mobilegestalt launchd-cache/laun
     stage ipad-guest-tools "$G/$t"
 done
 # The iPhone 5's root is read-only and its sandbox lets it_agent exec only from the system volume, so its
-# preparation bakes the armv7 httpget (LightTouchMac's Wi-Fi check) into the image rather than the harness putting it.
+# preparation bakes the armv7 proxy/trust/httpget tools into the image rather than putting them at run time.
 stage ipad-guest-tools "$C/it-proxy/httpget-armv7"
+stage ipad-guest-tools "$C/it-proxy/itproxy-armv7"
+stage ipad-guest-tools "$C/it-proxy/ittrust-armv7"
 chmod 0644 "$OUT"/ipad-guest-tools.incomplete/*.plist "$OUT"/ipad-guest-tools.incomplete/*.h \
     "$OUT"/ipad-guest-tools.incomplete/*.exports
 

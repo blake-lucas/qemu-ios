@@ -152,6 +152,11 @@ void ios_bb_gps_get(const IosBbGps *g, char *out, size_t size)
              g->accuracy);
 }
 
+bool ios_bb_gps_session(const IosBbGps *g)
+{
+    return g->present && (g->ch >= 0 || (g->session_hook && g->session_hook(g->session_opaque)));
+}
+
 void ios_bb_gps_reset(IosBbGps *g)
 {
     g->ch = -1;

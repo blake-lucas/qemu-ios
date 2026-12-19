@@ -210,3 +210,19 @@ PASS; appinstall, applaunch, gles and audio SKIP because Harness.ipa is not buil
 
 Remaining notes:
 - The old guest fallback, `contrib/ipad1-hidbridge` (keyboard-and-network.md §1), was deleted once this landed; it is in git history (6195ffab76).
+
+## Host keyboard in the portable engine (iPod touch 4G, iPhone 4, iPad)
+
+`qemu_ios_portable_hardware_keyboard(attached)` plugs a `usb-kbd` (max-power 20 mA) into the EHCI root hub and
+unplugs it again (`contrib/ios-app/qemu-ios-ui.c`; the Mac app's `qemu_ios_ui_hardware_keyboard` calls it), and
+`qemu_ios_portable_key(usage, down)` feeds it USB HID usages. Two things found plugging it in repeatedly:
+
+- It always goes on port 1 (`port=1`). QEMU's free-port list hands the port just freed out last, so a second plug-in
+  landed on port 2, which the guest never looks at (the DT has one, `usb-ehci-port1`): iOS saw nothing.
+- usb-kbd queues 16 key events and drops the rest, and the guest reads nothing before SET_CONFIGURATION, so the keys
+  wait in a ring and go in one per 12 ms of guest time once the device has a configuration.
+
+iOS 6.1.6 (4G), 6.1.3 (iPhone 4) and 5.1.1 (iPad) took it as a hardware keyboard, hid the on-screen keyboard while it
+was plugged in, and followed a Mac-style Option layer (dead keys for accents, € £ © and the like). The A6 (iPhone 5)
+board accepts the plug-in but iOS 10 never enumerates it on its HSIC-only EHCI; the S5L8920 (3GS) and S5L8900 boards
+have no host controller.

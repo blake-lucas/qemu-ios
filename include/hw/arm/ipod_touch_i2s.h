@@ -173,6 +173,10 @@ typedef struct IPodTouchI2SState {
     Clock *lrclk;
     LM48821State *amplifier;
     double output_gain;
+    /* The codec's output level per channel (0 left, 1 right) where the
+     * machine models it: applied as the PCM leaves for the host voice. */
+    double (*codec_gain)(void *opaque, unsigned channel);
+    void *codec_gain_opaque;
 
     uint8_t ring[IT_I2S_RING_SIZE];
     /* Rate and amplifier control when each stereo frame entered the FIFO.

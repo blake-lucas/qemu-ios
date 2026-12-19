@@ -44,6 +44,14 @@ static SecCertificateRef certificate(CFAllocatorRef a, CFDataRef d) {
 static CFStringRef summary(SecCertificateRef c) {
     (void)c; calls++; return original_summary;
 }
+static int csops_result;
+static unsigned csops_flags = 0x1005u;
+static int mock_csops(int pid, unsigned int ops, void *useraddr, unsigned long usersize) {
+    (void)pid; (void)ops; calls++;
+    if (csops_result == 0 && useraddr && usersize >= sizeof(unsigned))
+        memcpy(useraddr, &csops_flags, sizeof(unsigned));
+    return csops_result;
+}
 void *test_symbol(void *handle, const char *name) {
     if (handle == RTLD_DEFAULT) {
         if (!ios6) return 0;
@@ -56,6 +64,7 @@ void *test_symbol(void *handle, const char *name) {
     if (!strcmp(name, "MISValidateSignatureAndCopyInfo")) return verify_info;
     if (!strcmp(name, "SecCertificateCreateWithData")) return certificate;
     if (!strcmp(name, "SecCertificateCopySubjectSummary")) return summary;
+    if (!strcmp(name, "csops")) return mock_csops;
     assert(0); return 0;
 }
 int main(void) {
@@ -149,6 +158,18 @@ int main(void) {
     assert(!strcmp(got, "com.example.harness"));
     assert(CFDictionaryGetValue((CFDictionaryRef)be, __builtin___CFStringMakeConstantString("get-task-allow")) == kCFBooleanTrue);
     CFRelease((CFTypeRef)bi); CFRelease(be);
+    // iOS 10's installd wants the bundle identifier as the signing identifier and an application-identifier: a
+    // bundle that names one gets both (the signature's other entitlements kept).
+    static const char named[] = "<plist version=\"1.0\"><dict><key>CFBundleExecutable</key><string>Test</string>"
+        "<key>CFBundleIdentifier</key><string>com.example.bundle</string></dict></plist>";
+    fd = open(infofile, 0x401); assert(write(fd, named, sizeof named - 1) == sizeof named - 1); close(fd);
+    bi = 0; be = 0; signature_info(bp, &bi, &be);
+    assert(bi && CFStringGetCString(bi, got, sizeof got, 0x08000100) && !strcmp(got, "com.example.bundle"));
+    CFTypeRef appid = CFDictionaryGetValue((CFDictionaryRef)be, __builtin___CFStringMakeConstantString("application-identifier"));
+    assert(appid && CFEqual(appid, bi));
+    assert(CFDictionaryGetValue((CFDictionaryRef)be, __builtin___CFStringMakeConstantString("get-task-allow")) == kCFBooleanTrue);
+    CFRelease((CFTypeRef)bi); CFRelease(be);
+    fd = open(infofile, 0x401); assert(write(fd, plist, sizeof plist - 1) == sizeof plist - 1); close(fd);
     // Binary bundle plists use the same bounded metadata resolution.
     CFDataRef xml = CFDataCreate(0, (const unsigned char *)plist, sizeof plist - 1);
     CFTypeRef parsed = CFPropertyListCreateFromXMLData(0, xml, 0, 0);
@@ -182,5 +203,20 @@ int main(void) {
     assert(as_MISValidateSignatureAndCopyInfo(expected_path, (void *)2, &six) == 0 && six);
     assert(!CFDictionaryGetValue(six, signing_id_key) && CFDictionaryGetValue(six, entitlements_key));
     CFRelease(six); CFRelease(expected_path); unlink(file);
-    puts("PASS: original signing info, iOS 6 signature info, certificate scope, Copy ownership, and process scope");
+    // iOS 10 installd: csops(0, CS_OPS_STATUS, ...) clears CS_ENFORCEMENT (0x1000) so installd skips
+    // WatchKit 1.0/2.0 stub validation, while preserving other flags, other ops/pids, errors, and other processes.
+    program = "installd";
+    unsigned flags = 0;
+    assert(as_csops(0, 0, &flags, sizeof flags) == 0 && flags == 0x0005u);
+    flags = 0;
+    assert(as_csops(123, 0, &flags, sizeof flags) == 0 && flags == 0x1005u);
+    flags = 0;
+    assert(as_csops(0, 1, &flags, sizeof flags) == 0 && flags == 0x1005u);
+    flags = 0x1005u;
+    assert(as_csops(0, 0, &flags, 2) == 0 && flags == 0x1005u);
+    csops_result = -1; flags = 0x1005u;
+    assert(as_csops(0, 0, &flags, sizeof flags) == -1 && flags == 0x1005u);
+    csops_result = 0; program = "amfid"; flags = 0;
+    assert(as_csops(0, 0, &flags, sizeof flags) == 0 && flags == 0x1005u);
+    puts("PASS: original signing info, iOS 6 signature info, certificate scope, Copy ownership, process scope, and installd csops");
 }

@@ -20,7 +20,10 @@
  *    reads come from that copy (gles_guest_rw_hook): the 16 floats of a matrix, a
  *    uniform's values, the client arrays and indices of a draw. For a draw the vCPU
  *    keeps its own copy of each context's array state, taken from the bridge's at
- *    every sync call and kept up by the queued calls that change it.
+ *    every sync call and kept up by the queued calls that change it, VAO binds
+ *    included (glq_mirror_vao). A read ahead that fails sends the call to the
+ *    bridge as a sync call instead of faulting: the bridge reads with its own
+ *    state, and faults a page in only where the guest's call really reads it.
  *  - A glFinish or glFlush with no call in the share group since that context's
  *    last one, and a glGetError with no call since one found no error, are answered
  *    here: backboardd does both once a frame without drawing, and the host context
@@ -58,10 +61,29 @@ typedef struct {
     uint32_t size, type, stride, ptr;
 } GlqArray;
 
+/* A VAO's share of the array state (gles_vao_swap's): its arrays and element buffer, as the mirror last had them. */
+typedef struct {
+    GlqArray vertex, color, normal, pointsize, texcoord[GLES_MAX_TEXUNITS], attr[GLES_MAX_ATTRIBS];
+    bool element_bound;
+} GlqVao;
+
 typedef struct {
     GlqArray vertex, color, normal, pointsize, texcoord[GLES_MAX_TEXUNITS], attr[GLES_MAX_ATTRIBS];
     uint32_t unit;
     bool array_bound, element_bound, program;
+    /*
+     * OES_vertex_array_object. glBindVertexArrayOES is queued like any state call, and it
+     * swaps the arrays and the element buffer, so the mirror swaps them too: the bound
+     * VAO's name, and each other VAO's state as it was when unbound. A VAO the mirror has
+     * no copy of (new, or one whose state it lost) leaves the arrays unknown until the
+     * next sync call refreshes them; draws wait meanwhile. Bounce the Bunny's (Unity 3.3)
+     * mesh VAOs carry their index buffers: with the bind unmirrored, a draw's index offset
+     * (0xfee) was read as a guest pointer and the game died of SIGSEGV at its title
+     * screen (issue 66).
+     */
+    uint32_t vao;
+    bool vao_unknown;
+    GHashTable *vaos;               /* name -> GlqVao */
     /*
      * The share group's IOSurface textures (added only by a sync call). A draw re-reads a
      * surface whose memory changed, first checking through the vCPU's MMU that the memory
@@ -96,6 +118,8 @@ static struct {
     /* LT_GL_THREAD_LOG: per slot, the waits' count, time behind queued calls and own time */
     uint64_t wait_n[GLES_OP_BASE + 16], wait_behind[GLES_OP_BASE + 16], wait_own[GLES_OP_BASE + 16];
 } glq = { .on = -1 };
+
+static void glq_mirror_free(gpointer p);
 
 static const uint8_t glq_flags[GLES_ID_MAX + 1] = {
 #define GLES_FN(n, f, id, argc, fl) [id] = (fl),
@@ -230,7 +254,7 @@ static bool glq_enabled(void)
             qemu_cond_init(&glq.work);
             qemu_cond_init(&glq.done);
             glq.arena = g_malloc(GLQ_ARENA);
-            glq.mirrors = g_hash_table_new_full(NULL, NULL, NULL, g_free);
+            glq.mirrors = g_hash_table_new_full(NULL, NULL, NULL, glq_mirror_free);
             glq.groups = g_hash_table_new_full(NULL, NULL, NULL, g_free);
             qemu_thread_create(&glq.thread, "gles-gl", glq_worker, NULL, QEMU_THREAD_DETACHED);
         }
@@ -290,6 +314,16 @@ static void gles_queue_run(void (*fn)(void *), void *opaque)
     glq_wait_idle();
 }
 
+static void glq_mirror_free(gpointer p)
+{
+    GlqMirror *m = p;
+
+    if (m->vaos) {
+        g_hash_table_destroy(m->vaos);
+    }
+    g_free(m);
+}
+
 static GlqMirror *glq_mirror(uint32_t ctx)
 {
     GlqMirror *m = g_hash_table_lookup(glq.mirrors, GUINT_TO_POINTER(ctx));
@@ -311,6 +345,57 @@ static void glq_mirror_array(GlqArray *m, const GLESArray *a)
     m->ptr = a->ptr;
 }
 
+/* The live arrays into VAO `name`'s copy, or that copy forgotten while they are unknown. */
+static void glq_vao_save(GlqMirror *m, uint32_t name)
+{
+    GlqVao *v;
+
+    if (m->vao_unknown) {
+        if (m->vaos) {
+            g_hash_table_remove(m->vaos, GUINT_TO_POINTER(name));
+        }
+        return;
+    }
+    if (!m->vaos) {
+        m->vaos = g_hash_table_new_full(NULL, NULL, NULL, g_free);
+    }
+    v = g_hash_table_lookup(m->vaos, GUINT_TO_POINTER(name));
+    if (!v) {
+        v = g_new(GlqVao, 1);
+        g_hash_table_insert(m->vaos, GUINT_TO_POINTER(name), v);
+    }
+    v->vertex = m->vertex;
+    v->color = m->color;
+    v->normal = m->normal;
+    v->pointsize = m->pointsize;
+    memcpy(v->texcoord, m->texcoord, sizeof(v->texcoord));
+    memcpy(v->attr, m->attr, sizeof(v->attr));
+    v->element_bound = m->element_bound;
+}
+
+/* A queued glBindVertexArrayOES, as gles_vao_bind does it. */
+static void glq_mirror_vao(GlqMirror *m, uint32_t name)
+{
+    const GlqVao *v;
+
+    if (name == m->vao) {
+        return;
+    }
+    glq_vao_save(m, m->vao);
+    m->vao = name;
+    v = m->vaos ? g_hash_table_lookup(m->vaos, GUINT_TO_POINTER(name)) : NULL;
+    m->vao_unknown = !v;
+    if (v) {
+        m->vertex = v->vertex;
+        m->color = v->color;
+        m->normal = v->normal;
+        m->pointsize = v->pointsize;
+        memcpy(m->texcoord, v->texcoord, sizeof(m->texcoord));
+        memcpy(m->attr, v->attr, sizeof(m->attr));
+        m->element_bound = v->element_bound;
+    }
+}
+
 /* After a sync call, with the worker idle: the bridge's array state is the truth. */
 static void glq_mirror_refresh(uint32_t ctx)
 {
@@ -324,6 +409,24 @@ static void glq_mirror_refresh(uint32_t ctx)
     h = h ? h : &gh_legacy;
     m = glq_mirror(ctx);
     m->surfaces = h->surfaces;
+    if (h->vao_bound != m->vao) {
+        /* A bind that ran here (the bound VAO deleted, or the bind waited): the mirror's arrays are the old one's. */
+        glq_vao_save(m, m->vao);
+        m->vao = h->vao_bound;
+    }
+    if (m->vaos) {
+        /* Deleted VAOs go, so a name made again starts empty (the default, 0, is never in h->vaos). */
+        GHashTableIter it;
+        gpointer key;
+
+        g_hash_table_iter_init(&it, m->vaos);
+        while (g_hash_table_iter_next(&it, &key, NULL)) {
+            if (key && !(h->vaos && g_hash_table_contains(h->vaos, key))) {
+                g_hash_table_iter_remove(&it);
+            }
+        }
+    }
+    m->vao_unknown = false;
     glq_mirror_array(&m->vertex, &h->vertex);
     glq_mirror_array(&m->color, &h->color);
     glq_mirror_array(&m->normal, &h->normal);
@@ -389,11 +492,11 @@ static bool glq_want(GlqPrefetch *p, uint32_t va, uint32_t len)
 }
 
 /* An ES 1.1 array as gles_bind_array reads it for elements [first, first + count). */
-static bool glq_want_array(GlqPrefetch *p, const GlqArray *a, uint32_t first, uint32_t count)
+static bool glq_want_array(GlqPrefetch *p, const GlqArray *a, uint32_t first, uint32_t count, bool null_base)
 {
     uint32_t esz = gles_type_size(a->type) * a->size, stride;
 
-    if (!a->enabled || a->vbo || !a->ptr || !count || !esz) {
+    if (!a->enabled || a->vbo || !gles_array_sourced(a->ptr, false, first, null_base) || !count || !esz) {
         return true;
     }
     stride = a->stride ? a->stride : esz;
@@ -405,23 +508,26 @@ static bool glq_want_draw(GlqPrefetch *p, const GlqMirror *m, uint32_t mode, uin
 {
     if (m->program) {                   /* gles_es2_bind_attr */
         for (unsigned i = 0; i < GLES_MAX_ATTRIBS; i++) {
-            if (!glq_want_array(p, &m->attr[i], first, count)) {
+            if (!glq_want_array(p, &m->attr[i], first, count, false)) {
                 return false;
             }
         }
         return true;
     }
-    if (!glq_want_array(p, &m->vertex, first, count) ||
-        !glq_want_array(p, &m->color, first, count) ||
-        !glq_want_array(p, &m->normal, first, count)) {
+    bool null_base = !m->vertex.ptr && !m->vertex.vbo;   /* see gles_array_sourced */
+
+    if (!glq_want_array(p, &m->vertex, first, count, null_base) ||
+        !glq_want_array(p, &m->color, first, count, null_base) ||
+        !glq_want_array(p, &m->normal, first, count, null_base)) {
         return false;
     }
     for (unsigned i = 0; i < GLES_MAX_TEXUNITS; i++) {
-        if (!glq_want_array(p, &m->texcoord[i], first, count)) {
+        if (!glq_want_array(p, &m->texcoord[i], first, count, null_base)) {
             return false;
         }
     }
-    if (mode == GL_POINTS && m->pointsize.enabled && !m->pointsize.vbo && m->pointsize.ptr) {
+    if (mode == GL_POINTS && m->pointsize.enabled && !m->pointsize.vbo &&
+        gles_array_sourced(m->pointsize.ptr, false, first, null_base)) {
         uint32_t stride = m->pointsize.stride ? m->pointsize.stride : 4;   /* gles_draw_sized_points */
 
         return glq_want(p, m->pointsize.ptr + stride * first, stride * count);
@@ -471,6 +577,9 @@ static void glq_mirror_note(GlqMirror *m, uint32_t slot, const uint32_t *a)
         return;
     case GLES_ID_glUseProgram:
         m->program = a[0] != 0;
+        return;
+    case GLES_ID_glBindVertexArrayOES:
+        glq_mirror_vao(m, a[0]);
         return;
     case GLES_ID_glVertexAttribPointer:     /* index, size, type, normalized, stride, ptr */
         if (a[0] < GLES_MAX_ATTRIBS) {
@@ -531,7 +640,7 @@ static bool glq_plan(CPUState *cpu, GlqMirror *m, uint32_t slot, uint32_t argc, 
         return a[3] && n && n <= 65536 && glq_want(p, a[3], n * 4);
     }
     case GLES_SLOT_DRAW_ARRAYS:
-        if (glq_surfaces(m) || (m->program && !a[2])) {
+        if (glq_surfaces(m) || m->vao_unknown || (m->program && !a[2])) {
             return false;
         }
         return glq_want_draw(p, m, a[0], a[1], a[2]);
@@ -539,7 +648,8 @@ static bool glq_plan(CPUState *cpu, GlqMirror *m, uint32_t slot, uint32_t argc, 
         uint32_t count = a[1], itype = a[2], iptr = a[3], isz = gles_type_size(itype);
         uint32_t lo = UINT32_MAX, hi = 0;
 
-        if (glq_surfaces(m) || (itype != GL_UNSIGNED_BYTE && itype != GL_UNSIGNED_SHORT) || !count) {
+        if (glq_surfaces(m) || m->vao_unknown || (itype != GL_UNSIGNED_BYTE && itype != GL_UNSIGNED_SHORT) ||
+            !count) {
             return false;
         }
         if (m->element_bound) {
@@ -553,6 +663,7 @@ static bool glq_plan(CPUState *cpu, GlqMirror *m, uint32_t slot, uint32_t argc, 
         }
         *idx = g_malloc(count * isz);
         if (gles_guest_rw(cpu, iptr, *idx, count * isz, 0)) {
+            gles_guest_fault_cancel();          /* the bridge reads them (see the top) */
             return false;
         }
         for (uint32_t i = 0; i < count; i++) {
@@ -661,32 +772,37 @@ static int64_t gles_queue_call(CPUState *cpu, uint32_t slot, uint32_t ctx, uint3
     if (m && slot < GLES_OP_BASE && !qatomic_read(&glq.sync_slot[slot]) && gles_allowed &&
         glq_plan(cpu, m, slot, argc, a, &p, &idx)) {
         uint64_t ahead = glq.ahead;
+        bool read = true;
 
         r = glq_alloc(p.bytes, &off);
-        for (uint32_t i = 0; i < p.n; i++) {
+        for (uint32_t i = 0; i < p.n && read; i++) {
             /* The indices were read already; the rest is read now, as the guest has them. */
             uint8_t *dst = glq.arena + off + p.r[i].off;
 
             if (idx && i == 0 && slot == GLES_SLOT_DRAW_ELEMENTS) {
                 memcpy(dst, idx, p.r[i].len);
             } else if (gles_guest_rw(cpu, p.r[i].va, dst, p.r[i].len, 0)) {
-                /* A page to fault in: nothing is queued, the guest reissues the call. */
+                /* Nothing is queued: the bridge runs the call below and faults the page in if the call reads
+                 * it (the guest then reissues the call), or reads what the mirror got wrong. */
+                gles_guest_fault_cancel();
                 glq.ahead = ahead;
-                return -1;
+                read = false;
             }
             p.r[i].off += off;
         }
-        r->cpu = cpu;
-        r->slot = slot;
-        r->ctx = ctx;
-        r->argc = argc;
-        memcpy(r->args, a, argc * sizeof(uint32_t));
-        r->npre = p.n;
-        memcpy(r->pre, p.r, p.n * sizeof(GlqRegion));
-        glq_mirror_note(m, slot, a);
-        glq_commit(r);
-        glq.async++;
-        return 0;
+        if (read) {
+            r->cpu = cpu;
+            r->slot = slot;
+            r->ctx = ctx;
+            r->argc = argc;
+            memcpy(r->args, a, argc * sizeof(uint32_t));
+            r->npre = p.n;
+            memcpy(r->pre, p.r, p.n * sizeof(GlqRegion));
+            glq_mirror_note(m, slot, a);
+            glq_commit(r);
+            glq.async++;
+            return 0;
+        }
     }
     r = glq_alloc(0, &off);
     r->cpu = cpu;
