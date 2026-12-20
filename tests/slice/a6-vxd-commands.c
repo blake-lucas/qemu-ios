@@ -1,8 +1,8 @@
 /* Both generations feed the same decoder command parser.
  * SLICE hw/arm/s5l8920_vxd.c define VXD_BS_SEGS
  * SLICE hw/arm/s5l8920_vxd.c typedef VXDRender
- * SLICE hw/arm/s5l8920_vxd.c define CMD_|VEC_H264_FE_SPS0|LLDMA_PERIPH_SHIFTREG|LLDMA_LAST|CMDS_
- * SLICE hw/arm/s5l8920_vxd.c fn vxd_parse_commands vxd_parse_render vxd_parse_packed
+ * SLICE hw/arm/s5l8920_vxd.c define CMD_|VEC_H264_FE_SPS0|VEC_MPEG4|LLDMA_PERIPH_SHIFTREG|LLDMA_LAST|CMDS_
+ * SLICE hw/arm/s5l8920_vxd.c fn vxd_write_reg vxd_parse_commands vxd_parse_render vxd_parse_packed
  * PKG glib-2.0
  */
 #include <assert.h>
@@ -136,6 +136,28 @@ int main(void)
     assert(!vxd_parse_commands(0x123000, sizeof(mem) - 4, 5, &a, false, false));
     mem[0x900 / 4 + 2] = 0;
     assert(!vxd_parse_render(0x123000, 0x900, &a, false));
+    uint32_t mpeg4[] = {
+        CMD_REGVALPAIR_WRITE << 28 | 4,
+        VEC_MPEG4_FE_SPS0, 0x1d,
+        VEC_MPEG4_FE_VOP_SPS0, 0x26a0,
+        VEC_MPEG4_FE_VOP_PPS0, 0,
+        VEC_MPEG4_FE_SLICE0, 0x8000,
+        CMD_RENDEC_WRITE << 28 | 15,
+        (7 << 16) | (0xe58 << 2) | 3, 2, 0, 0, 0,
+        (5 << 16) | (0xe74 << 2) | 3, 0, 0x1234, 0,
+        (9 << 16) | (0x1000 << 2) | 3,
+        0x0013f1df, 0x0013f1df, 0x04043000, 0x478000, 0x4a0000,
+        CMD_SR_SETUP << 28, 2, 0,
+        CMD_LLDMA << 28 | (0x800 >> 4),
+        CMD_COMPLETION << 28,
+    };
+    memcpy((char *)mem + 0x400, mpeg4, sizeof(mpeg4));
+    assert(vxd_parse_commands(0x123000, 0x400, G_N_ELEMENTS(mpeg4), &b, false, false));
+    assert(b.mp4_sps0 == 0x1d && b.mp4_vop_sps0 == 0x26a0);
+    assert(b.mp4_vop_pps0 == 0 && b.mp4_slice0 == 0x8000);
+    assert(b.mp4_be_vop_sps0 == 2 && b.mp4_be_vop_pps0 == 0 && b.mp4_trd == 0x1234);
+    assert(b.sr_offset == 2 && b.bs_va == 0x900000 && b.bs_len == 231);
+    assert(b.size == 0x0013f1df && b.mode == 0x04043000 && b.luma == 0x478000 && b.chroma == 0x4a0000);
     puts(
         "ok: legacy, A6 LLDMA and packed DEVA command streams, extended stride");
 }

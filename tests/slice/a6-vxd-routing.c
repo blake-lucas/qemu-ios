@@ -15,6 +15,14 @@
 #include <string.h>
 #include <assert.h>
 #include "s5l8920_vxd_h264.h"
+typedef struct VXDMPEG4 VXDMPEG4;
+static void vxd_mpeg4_free(VXDMPEG4 *p) { }
+typedef uint64_t hwaddr;
+static bool vxd_translate(uint32_t ptd, uint32_t va, hwaddr *pa)
+{
+    *pa = va;
+    return true;
+}
 struct VXDH264 {
     int calls, next;
     int64_t tags[2];

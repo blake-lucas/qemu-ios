@@ -60,6 +60,10 @@ static int vxd_decode(S5L8920VXDState *s, uint32_t ptd, void *render)
 {
     return 0;
 }
+static int vxd_decode_mpeg4(S5L8920VXDState *s, uint32_t ptd, void *render)
+{
+    return 0;
+}
 #include "slice.h"
 int main(void)
 {
