@@ -7,8 +7,9 @@
  * firmware's interfaces, the comms area at +0x2fd8..+0x2fff and the two
  * message rings in MTX data RAM, which the host sees at +0x2000.
  *
- * Only H.264 decodes (s5l8920_vxd_h264.c); MPEG-4 renders complete without a
- * picture. IT_VXD_TRACE=FILE logs the conversation to FILE.
+ * H.264 and progressive Simple Profile MPEG-4 decode on the host
+ * (s5l8920_vxd_h264.c / s5l8920_vxd_mpeg4.c). IT_VXD_TRACE=FILE logs the
+ * conversation to FILE.
  */
 #include "qemu/osdep.h"
 #include "hw/core/sysbus.h"
@@ -21,6 +22,7 @@
 #include "migration/vmstate.h"
 #include "hw/core/qdev-properties.h"
 #include "s5l8920_vxd_h264.h"
+#include "s5l8920_vxd_mpeg4.h"
 
 #define TYPE_S5L8920_VXD "s5l8920.vxd"
 OBJECT_DECLARE_SIMPLE_TYPE(S5L8920VXDState, S5L8920_VXD)
@@ -98,6 +100,7 @@ typedef struct VXDTarget {
 
 typedef struct VXDStream {
     VXDH264 *codec;
+    VXDMPEG4 *mpeg4;
     uint32_t tag;
     uint64_t used;
     /* Reordered output belongs to this stream's original render buffer. */
@@ -130,6 +133,7 @@ static void vxd_streams_clear(S5L8920VXDState *s)
 {
     for (unsigned i = 0; i < VXD_STREAMS; i++) {
         vxd_h264_free(s->streams[i].codec);
+        vxd_mpeg4_free(s->streams[i].mpeg4);
     }
     memset(s->streams, 0, sizeof(s->streams));
     s->stream_clock = 0;
@@ -154,6 +158,7 @@ static VXDStream *vxd_stream(S5L8920VXDState *s, uint32_t tag)
      * the same page directory. Sharing one DPB lets the former reset the latter.
      * Bound host state; an evicted idle stream resumes at its next IDR. */
     vxd_h264_free(oldest->codec);
+    vxd_mpeg4_free(oldest->mpeg4);
     *oldest = (VXDStream){ .codec = vxd_h264_new(), .tag = tag,
                            .used = ++s->stream_clock };
     return oldest;
@@ -212,23 +217,33 @@ static bool vxd_rw(uint32_t ptd, uint32_t va, void *buf, size_t len, bool write)
 /* What one render command buffer asks of the decoder (psb's DXVA command set). */
 typedef struct VXDRender {
     uint32_t fe[5];          /* VEC H264 FE SPS0, PPS0, CUR_PIC0, SLICE0, SLICE1 */
+    uint32_t mp4_sps0, mp4_vop_sps0, mp4_vop_pps0, mp4_slice0;
+    uint32_t mp4_be_vop_sps0, mp4_be_vop_pps0, mp4_trd;
     uint32_t sr_offset;
     uint32_t bs_va, bs_len;  /* the bitstream LLDMA, to the VEC shift register: its start, its total length */
     uint32_t seg_va[VXD_BS_SEGS], seg_len[VXD_BS_SEGS];   /* and its descriptors' pieces */
     unsigned segs;
     uint32_t size, mode, luma, chroma, row_stride;
+    bool last;
 } VXDRender;
 
-#define CMD_REGVALPAIR_WRITE 0x1
-#define CMD_RENDEC_WRITE     0x2
-#define CMD_RENDEC_INLINE    0x5
-#define CMD_COMPLETION       0x6
-#define CMD_HEADER           0x7
-#define CMD_HEADER_EXT       0x9
-#define CMD_LLDMA            0xa
-#define CMD_SR_SETUP         0xb
-#define CMD_SLLDMA           0xc
+#define CMD_REGVALPAIR_WRITE 0x1u
+#define CMD_RENDEC_WRITE     0x2u
+#define CMD_RENDEC_INLINE    0x5u
+#define CMD_COMPLETION       0x6u
+#define CMD_HEADER           0x7u
+#define CMD_HEADER_EXT       0x9u
+#define CMD_LLDMA            0xau
+#define CMD_SR_SETUP         0xbu
+#define CMD_SLLDMA           0xcu
 #define VEC_H264_FE_SPS0     0x04800a00
+#define VEC_MPEG4_FE_SPS0     0x04800e00
+#define VEC_MPEG4_FE_VOP_SPS0 0x04800e04
+#define VEC_MPEG4_FE_VOP_PPS0 0x04800e08
+#define VEC_MPEG4_FE_SLICE0   0x04800e10
+#define VEC_MPEG4_BE_VOP_SPS0 0xe58
+#define VEC_MPEG4_BE_VOP_PPS0 0xe60
+#define VEC_MPEG4_BE_VOP_TRD  0xe78
 #define LLDMA_PERIPH_SHIFTREG 0x820
 #define LLDMA_LAST           0x80000000u
 #define CMDS_DISPLAY_PICTURE_SIZE 0x1000   /* MSVDX_CMDS registers, as RENDEC chunks address them */
@@ -236,6 +251,20 @@ typedef struct VXDRender {
 #define CMDS_LUMA_RECONSTRUCTED   0x100c
 #define CMDS_CHROMA_RECONSTRUCTED 0x1010
 #define CMDS_EXTENDED_ROW_STRIDE  0x1040
+
+static void vxd_write_reg(VXDRender *r, uint32_t reg, uint32_t value)
+{
+    if (reg >= VEC_H264_FE_SPS0 && reg < VEC_H264_FE_SPS0 + 0x14) {
+        r->fe[(reg - VEC_H264_FE_SPS0) / 4] = value;
+        return;
+    }
+    switch (reg) {
+    case VEC_MPEG4_FE_SPS0: r->mp4_sps0 = value; break;
+    case VEC_MPEG4_FE_VOP_SPS0: r->mp4_vop_sps0 = value; break;
+    case VEC_MPEG4_FE_VOP_PPS0: r->mp4_vop_pps0 = value; break;
+    case VEC_MPEG4_FE_SLICE0: r->mp4_slice0 = value; break;
+    }
+}
 
 /* a6: the commands AppleVXD390 adds (extended header, inline rendec, context transfer); off, AppleVXD375's. */
 static bool vxd_parse_commands(uint32_t ptd, uint32_t commands,
@@ -265,17 +294,14 @@ static bool vxd_parse_commands(uint32_t ptd, uint32_t commands,
                 uint32_t reg = 0x04800000 | (c[i] & 0xffff);
                 if (count > words - i - 1) return false;
                 for (unsigned j = 0; j < count; j++, reg += 4) {
-                    if (reg >= VEC_H264_FE_SPS0 && reg < VEC_H264_FE_SPS0 + 0x14)
-                        r->fe[(reg - VEC_H264_FE_SPS0) / 4] = c[i + 1 + j];
+                    vxd_write_reg(r, reg, c[i + 1 + j]);
                 }
                 i += 1 + count;
                 break;
             }
             for (unsigned k = 0; k < n && i + 2 + 2 * k < words; k++) {
                 uint32_t reg = c[i + 1 + 2 * k];
-                if (reg >= VEC_H264_FE_SPS0 && reg < VEC_H264_FE_SPS0 + 0x14) {
-                    r->fe[(reg - VEC_H264_FE_SPS0) / 4] = c[i + 2 + 2 * k];
-                }
+                vxd_write_reg(r, reg, c[i + 2 + 2 * k]);
             }
             i += 1 + 2 * n;
             break;
@@ -295,6 +321,9 @@ static bool vxd_parse_commands(uint32_t ptd, uint32_t commands,
                     case CMDS_LUMA_RECONSTRUCTED: r->luma = v; break;
                     case CMDS_CHROMA_RECONSTRUCTED: r->chroma = v; break;
                     case CMDS_EXTENDED_ROW_STRIDE: r->row_stride = v & 0x3ffc0; break;
+                    case VEC_MPEG4_BE_VOP_SPS0: r->mp4_be_vop_sps0 = v; break;
+                    case VEC_MPEG4_BE_VOP_PPS0: r->mp4_be_vop_pps0 = v; break;
+                    case VEC_MPEG4_BE_VOP_TRD: r->mp4_trd = v; break;
                     }
                 }
                 k += 1 + count;
@@ -315,6 +344,9 @@ static bool vxd_parse_commands(uint32_t ptd, uint32_t commands,
                 case CMDS_LUMA_RECONSTRUCTED: r->luma = v; break;
                 case CMDS_CHROMA_RECONSTRUCTED: r->chroma = v; break;
                 case CMDS_EXTENDED_ROW_STRIDE: r->row_stride = v & 0x3ffc0; break;
+                case VEC_MPEG4_BE_VOP_SPS0: r->mp4_be_vop_sps0 = v; break;
+                case VEC_MPEG4_BE_VOP_PPS0: r->mp4_be_vop_pps0 = v; break;
+                case VEC_MPEG4_BE_VOP_TRD: r->mp4_trd = v; break;
                 }
             }
             i += 1 + count;
@@ -522,6 +554,59 @@ static int vxd_decode(S5L8920VXDState *s, uint32_t ptd, const VXDRender *r)
     return got;
 }
 
+static int vxd_decode_mpeg4(S5L8920VXDState *s, uint32_t ptd, const VXDRender *r)
+{
+    static const unsigned strides[8] = { 384, 768, 1280, 1920, 512, 1024, 2048, 4096 };
+    if (!r->segs || !r->bs_len || r->bs_len > 16 * 1024 * 1024) return -1;
+    g_autofree uint8_t *buf = g_malloc(r->bs_len);
+    for (unsigned i = 0, at = 0; i < r->segs; at += r->seg_len[i++]) {
+        if (!vxd_rw(ptd, r->seg_va[i], buf + at, r->seg_len[i], false)) {
+            return -1;
+        }
+    }
+
+    VXDStream *stream = vxd_stream(s, s->a6 ? ptd : 0);
+    if (!stream->mpeg4) {
+        stream->mpeg4 = vxd_mpeg4_new();
+    }
+    if (!stream->mpeg4) return -1;
+    if (r->last) {
+        stream->seq++;
+        unsigned stride = s->a6 && (r->mode & (1u << 28)) ? r->row_stride : strides[(r->mode >> 24) & 7];
+        if (!stride || stride > 16320) return -1;
+        stream->target[stream->seq % VXD_TARGETS] = (VXDTarget){ stream->seq, ptd, r->luma, r->chroma, stride };
+    }
+    VXDMPEG4Slice sl = {
+        .data = buf, .len = r->bs_len, .sr_bit = r->sr_offset,
+        .sps0 = r->mp4_sps0, .vop_sps0 = r->mp4_vop_sps0,
+        .vop_pps0 = r->mp4_vop_pps0, .slice0 = r->mp4_slice0,
+        .be_vop_sps0 = r->mp4_be_vop_sps0, .be_vop_pps0 = r->mp4_be_vop_pps0,
+        .trd = r->mp4_trd, .last = r->last, .tag = stream->seq,
+    };
+    VXDPicture pic;
+    int got = vxd_mpeg4_decode(stream->mpeg4, &sl, &pic);
+    if (got > 0) {
+        const VXDTarget *t = &stream->target[(uint64_t)pic.tag % VXD_TARGETS];
+        if (pic.tag < 0 || t->seq != pic.tag) return -1;
+        if (s->a6 && t->stride < (unsigned)pic.width) return -1;
+        unsigned w = s->a6 ? pic.width : MIN((unsigned)pic.width, t->stride), hgt = pic.height;
+        g_autofree uint8_t *row = g_malloc(w);
+        for (unsigned y = 0; y < hgt; y++) {
+            vxd_rw(t->ptd, t->luma + y * t->stride, (void *)(pic.plane[0] + y * pic.stride[0]), w, true);
+        }
+        for (unsigned y = 0; y < hgt / 2; y++) {
+            for (unsigned x = 0; x < w / 2; x++) {
+                row[2 * x] = pic.plane[1][y * pic.stride[1] + x];
+                row[2 * x + 1] = pic.plane[2][y * pic.stride[2] + x];
+            }
+            vxd_rw(t->ptd, t->chroma + y * t->stride, row, w, true);
+        }
+        VXD_LOG(s, "MPEG-4 picture %" PRId64 " %ux%u to %08x/%08x stride %u\n",
+                pic.tag, w, hgt, t->luma, t->chroma, t->stride);
+    }
+    return got;
+}
+
 /* The firmware's start: its signature and where its rings are. */
 static void vxd_firmware_start(S5L8920VXDState *s)
 {
@@ -618,7 +703,9 @@ static void vxd_message(S5L8920VXDState *s, const uint32_t *msg, unsigned words)
     if (!parsed && compact && id == MSG_RENDER)
         parsed = vxd_parse_packed(ptd, msg[2], msg[1] >> 16, &r);
     if (compact && !r.mode) r.mode = msg[4];
-    int got = parsed ? vxd_decode(s, ptd, &r) : -2;
+    r.last = flags & RENDER_HOST_INT;
+    int got = parsed ? (((r.mode >> 16) & 7) == 4 ? vxd_decode_mpeg4(s, ptd, &r) :
+                        vxd_decode(s, ptd, &r)) : -2;
     VXD_LOG(s, "message %02x fence %u slice %08x: %s\n", id, fence, words > 6 ? msg[6] : 0,
             got == 1 ? "picture" : got == 0 ? "slice" : got == -1 ? "FAILED" : "not a render");
     /*

@@ -12,6 +12,8 @@
 typedef struct VXDH264 {
     unsigned frames;
 } VXDH264;
+typedef struct VXDMPEG4 VXDMPEG4;
+static void vxd_mpeg4_free(VXDMPEG4 *codec) { }
 static unsigned live;
 static VXDH264 *vxd_h264_new(void)
 {
